@@ -85,7 +85,8 @@ def recency_weights(dates: pd.Series, as_of: str, half_life_days: float) -> np.n
 # ----------------------------------------------------------------------------- fitting
 def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: float = 240.0,
                coach_games: int = 600, calib_games: int = 30, calibrate: bool = True,
-               score_games: int = 150, score_sims: int = 20, verbose: bool = True) -> ModelBundle:
+               score_games: int = 150, score_sims: int = 20, drift_days: int = 30,
+               verbose: bool = True) -> ModelBundle:
     t0 = time.time()
     log = (lambda *x: print(f"[{time.time() - t0:5.0f}s]", *x)) if verbose else (lambda *x: None)
     seasons = seasons or available_seasons()
@@ -99,7 +100,8 @@ def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: flo
     log(f"fitting on {before['games'].game_id.nunique()} games before {as_of} ({', '.join(seasons)})")
 
     pm = fit_player_model(before["actions"], before["rebounds"])
-    log("player model done")
+    drift = adjust_league_level(pm, before["actions"], as_of, days=drift_days)
+    log(f"player model done (league drift adjust: {drift})")
     tm = fit_team_model(before["actions"], before["fouls"])
     em = fit_endgame_model(before["possessions"], before["actions"], before["fouls"],
                            dict(zip(pm.players.tolist(), pm.ft)))
@@ -152,6 +154,40 @@ def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: flo
         bundle.pm.ctx_coef["lead"] = calibrate_score_effect(run_margin, verbose=verbose)
         log(f"score effect {bundle.pm.ctx_coef['lead']:+.2f} log-odds per 10 pts of lead")
     return bundle
+
+
+def adjust_league_level(pm: PlayerModel, actions: pd.DataFrame, as_of: str, days: int = 30) -> dict:
+    """League scoring drifts within a season (e.g. 2021-22 rose from 1.06 to 1.16 points per
+    possession). Player effects are kept, but league baselines are moved to the last `days`
+    days: make rate by zone (log-odds shift) and the turnover / foul-drawing shares."""
+    from nbasim.data.parse import ZONES
+    from nbasim.model.player import KINDS
+    recent_mask = pd.to_datetime(actions.date) >= pd.Timestamp(as_of) - pd.Timedelta(days=days)
+    if recent_mask.sum() < 5000:
+        return {}
+    w = actions["w"] if "w" in actions else pd.Series(1.0, index=actions.index)
+    logit = lambda q: np.log(q / (1 - q))
+    out = {}
+    f = actions[actions.kind == "fga"]
+    for i, z in enumerate(ZONES):
+        fz = f[f.zone == z]
+        overall = np.average(fz.made.astype(float), weights=w[fz.index])
+        recent = fz[recent_mask[fz.index]].made.astype(float).mean()
+        pm.zone_base[i] += logit(recent) - logit(overall)
+        out[z] = round(float(logit(recent) - logit(overall)), 3)
+    kind = np.where(actions.kind == "fga", actions.zone, actions.kind)
+    kind = pd.Series(kind, index=actions.index)
+    ratio = np.ones(len(KINDS))
+    for k in ("tov", "ft_trip"):
+        overall = np.average(kind.eq(k), weights=w)
+        recent = kind[recent_mask].eq(k).mean()
+        ratio[KINDS.index(k)] = recent / overall
+        out[k] = round(float(recent / overall), 3)
+    for arr in (pm.mix, pm.mix_post):
+        tot = arr.sum(1, keepdims=True)
+        arr *= ratio
+        arr *= tot / arr.sum(1, keepdims=True)
+    return out
 
 
 def _sim_minutes(bundle, cm, spec, sims):

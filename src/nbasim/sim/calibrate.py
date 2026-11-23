@@ -98,7 +98,7 @@ def calibrate_coach(run_games, cm, grid_role=(0.25, 0.5, 0.75), grid_fb=(0.0, 0.
 
 
 # ----------------------------------------------------------------------------- score effects
-def calibrate_score_effect(run_games, grid=(0.0, -0.05, -0.1, -0.15, -0.2, -0.3), verbose=True):
+def calibrate_score_effect(run_games, grid=(0.0, -0.03, -0.05, -0.07, -0.1), verbose=True):
     """Pick the score-effect strength (log-odds on shots per 10 points of lead) so the
     simulated margin spread matches how far real margins land from the simulated mean.
 
