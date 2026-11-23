@@ -6,6 +6,7 @@ Files that already exist are skipped, so the fetch can be stopped and resumed.
 from __future__ import annotations
 
 import logging
+import shutil
 import time
 from pathlib import Path
 
@@ -97,6 +98,10 @@ def fetch_season(season: str, season_type: str = "Regular Season", limit: int | 
 
     failed = []
     for gid in tqdm(game_ids, desc=season):
+        free_mb = shutil.disk_usage(config.DATA_DIR.parent).free / 1e6
+        if free_mb < config.MIN_FREE_DISK_MB:
+            raise SystemExit(f"stopping: only {free_mb:.0f} MB free on disk (need {config.MIN_FREE_DISK_MB}). "
+                             "Free space and re-run; finished games are kept.")
         try:
             fetch_game(season, gid)
         except Exception as e:

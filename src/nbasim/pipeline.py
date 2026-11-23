@@ -221,14 +221,31 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
 
 
 def simulate_game(bundle: ModelBundle, inp: dict, n_sims: int = 2000, seed: int = 0, cm=None,
-                  param_uncertainty: bool = True):
+                  param_uncertainty: bool = True, n_jobs: int = 1):
+    """Simulate one game n_sims times. n_jobs > 1 splits the sims across processes."""
     cm = cm or bundle.cm
     gp = GameParams.build(bundle.pm, bundle.tm, inp["home_ids"], inp["away_ids"], inp["home"], inp["away"],
                           b2b=inp.get("b2b", (False, False)))
+    if n_jobs <= 1 or n_sims < 200:
+        return _sim_chunk((gp, cm, bundle.em, inp, n_sims, seed, param_uncertainty))
+    from concurrent.futures import ProcessPoolExecutor
+    sizes = [n_sims // n_jobs + (i < n_sims % n_jobs) for i in range(n_jobs)]
+    jobs = [(gp, cm, bundle.em, inp, k, seed * 1000 + i, param_uncertainty) for i, k in enumerate(sizes)]
+    with ProcessPoolExecutor(n_jobs) as ex:
+        parts = list(ex.map(_sim_chunk, jobs))
+    boxes, teams, offset = [], [], 0
+    for (b, t), k in zip(parts, sizes):
+        boxes.append(b.assign(sim=b.sim + offset))
+        teams.append(t.assign(sim=t.sim + offset))
+        offset += k
+    return pd.concat(boxes, ignore_index=True), pd.concat(teams, ignore_index=True)
+
+
+def _sim_chunk(args):
+    gp, cm, em, inp, n, seed, pu = args
     factory = lambda g, rng: LearnedCoach(g, cm, inp["starters"], inp["exp_min"], inp["starter_rate"],
                                           inp["size"], rng)
-    return simulate(gp, n_sims=n_sims, seed=seed, coach_factory=factory, endgame=bundle.em,
-                    param_uncertainty=param_uncertainty)
+    return simulate(gp, n_sims=n, seed=seed, coach_factory=factory, endgame=em, param_uncertainty=pu)
 
 
 def pregame_spec(season: str, game_id: str) -> dict:

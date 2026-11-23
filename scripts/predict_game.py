@@ -32,7 +32,8 @@ def main():
     ap.add_argument("--bundle", required=True)
     ap.add_argument("--home", required=True)
     ap.add_argument("--away", required=True)
-    ap.add_argument("--sims", type=int, default=3000)
+    ap.add_argument("--sims", type=int, default=5000)
+    ap.add_argument("--jobs", type=int, default=6, help="CPU processes to use")
     ap.add_argument("--out", action="append", default=[], help="player name ruled out (repeatable)")
     ap.add_argument("--b2b-home", action="store_true")
     ap.add_argument("--b2b-away", action="store_true")
@@ -49,7 +50,7 @@ def main():
                 starters=[[h_ids.index(p) for p in h_st], [len(h_ids) + a_ids.index(p) for p in a_st]],
                 b2b=(a.b2b_home, a.b2b_away))
     inp = pregame_inputs(bundle, spec, out=out_ids)
-    box, teams = simulate_game(bundle, inp, n_sims=a.sims)
+    box, teams = simulate_game(bundle, inp, n_sims=a.sims, n_jobs=a.jobs)
 
     path = config.DATA_DIR / "sims" / f"{a.home}_{a.away}_{bundle.as_of}{'_out' if out_ids else ''}.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)

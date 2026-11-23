@@ -13,3 +13,6 @@ SEASONS = ["2021-22", "2022-23", "2023-24", "2024-25", "2025-26", "2026-27"]
 REQUEST_DELAY = 0.7
 REQUEST_TIMEOUT = 60
 MAX_RETRIES = 4
+
+# The downloader stops cleanly below this much free disk space.
+MIN_FREE_DISK_MB = 800
