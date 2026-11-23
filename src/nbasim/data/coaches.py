@@ -42,3 +42,18 @@ def coach_map(seasons: list[str], games: pd.DataFrame) -> dict:
             if pd.notna(t) and int(t) in hc:
                 out[(g.game_id, int(t))] = hc[int(t)]
     return out
+
+
+def team_rosters(season: str, refresh: bool = False) -> pd.DataFrame:
+    """player_id, team_id, name, jersey, position for a season (cached). For display only."""
+    path = config.RAW_DIR / season / "rosters.parquet"
+    if path.exists() and not refresh:
+        return pd.read_parquet(path)
+    rows = []
+    for t in static_teams.get_teams():
+        r = _call(commonteamroster.CommonTeamRoster, team_id=t["id"], season=season).get_data_frames()[0]
+        rows.append(pd.DataFrame({"player_id": r.PLAYER_ID.astype(int), "team_id": int(t["id"]),
+                                  "name": r.PLAYER, "jersey": r.NUM.astype(str), "position": r.POSITION}))
+    df = pd.concat(rows, ignore_index=True)
+    df.to_parquet(path, index=False)
+    return df

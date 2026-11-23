@@ -141,8 +141,9 @@ class CoachModel:
     def coefs(self, coach_id) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(out, in, timeout) coefficient vectors for one coach."""
         out, inn, to = self.out_coef.copy(), self.in_coef.copy(), self.to_coef.copy()
-        if coach_id in self.coach_ids and self.out_coach is not None:
-            c = self.coach_ids.index(coach_id)
+        ids = getattr(self, "coach_ids", [])  # bundles saved before per-coach effects
+        if coach_id in ids and getattr(self, "out_coach", None) is not None:
+            c = ids.index(coach_id)
             for k, name in enumerate(COACH_OUT):
                 if name == "intercept":
                     out[:len(OPP_TYPES)] += self.out_coach[c, k]
