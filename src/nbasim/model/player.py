@@ -30,6 +30,8 @@ KINDS = ZONES + ["tov", "ft_trip"]  # everything a player can do to end a "try"
 ZONE_GROUP = {"rim": 0, "paint": 0, "mid": 1, "corner3": 2, "above3": 2}  # for defender effects
 HEAVE_DIST = 36  # end-of-period heaves are modeled separately
 CONTEXT = ["off_home", "off_b2b", "def_b2b"]  # game-context effects on shot making
+# Score effects (leading teams relax) can't be fit here without confounding with team
+# strength, so they are calibrated by simulation instead (sim/calibrate.py).
 
 
 @dataclass

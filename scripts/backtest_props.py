@@ -59,11 +59,17 @@ def main():
     test = games[games.date >= a.as_of].sort_values("date").head(a.test)
     boxes = load_boxes(seasons)
 
-    rows, t0 = [], time.time()
+    rows, team_rows, t0 = [], [], time.time()
     for g in test.itertuples():
         inp = pregame_inputs(bundle, pregame_spec(g.season, g.game_id))
-        sim, _ = simulate_game(bundle, inp, n_sims=a.sims, seed=int(g.game_id) % 2**32)
+        sim, tsim = simulate_game(bundle, inp, n_sims=a.sims, seed=int(g.game_id) % 2**32)
         actual = boxes[boxes.game_id == g.game_id].set_index("player_id")
+        hp = actual.loc[actual.index.isin(inp["home_ids"]), "pts"].sum()
+        ap_ = actual.loc[actual.index.isin(inp["away_ids"]), "pts"].sum()
+        for name, x, y in (("margin", tsim.home - tsim.away, hp - ap_), ("total", tsim.home + tsim.away, hp + ap_)):
+            x = x.to_numpy()
+            team_rows.append(dict(game_id=g.game_id, stat=name, actual=y, sim_mean=x.mean(), sim_sd=x.std(),
+                                  pit=(x < y).mean() + rng.random() * (x == y).mean()))
         hist = boxes[boxes.date < g.date]
         for pid in inp["ids"]:
             if pid not in actual.index:
@@ -99,6 +105,14 @@ def main():
         "PIT 25-75%": ((d.pit > 0.25) & (d.pit < 0.75)).mean(),  # 0.50 if calibrated
     }), include_groups=False)
     print(summ.round(3).to_string())
+
+    t = pd.DataFrame(team_rows)
+    t.to_parquet(out.with_name(out.stem + "_teams.parquet"), index=False)
+    print("\nTeam level:")
+    print(t.groupby("stat").apply(lambda d: pd.Series({
+        "sim sd": d.sim_sd.mean(), "actual rmse": np.sqrt(((d.actual - d.sim_mean) ** 2).mean()),
+        "bias": (d.sim_mean - d.actual).mean(),
+        "PIT 25-75%": ((d.pit > 0.25) & (d.pit < 0.75)).mean()}), include_groups=False).round(2).to_string())
 
     print("\nReliability of P(over pseudo-line), all stats except minutes:")
     q = r[r.stat != "min"].copy()

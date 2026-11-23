@@ -24,7 +24,8 @@ from nbasim.model.coach import CoachModel, fit_coach_model
 from nbasim.model.endgame import EndgameModel, fit_clutch_gamma, fit_endgame_model
 from nbasim.model.player import PlayerModel, fit_player_model
 from nbasim.model.team import TeamModel, fit_team_model
-from nbasim.sim.calibrate import calibrate_coach, calibrate_pace, real_possessions_per_game
+from nbasim.sim.calibrate import (calibrate_coach, calibrate_pace, calibrate_score_effect,
+                                  real_possessions_per_game)
 from nbasim.sim.coach import LearnedCoach
 from nbasim.sim.games import game_spec
 from nbasim.sim.params import GameParams
@@ -84,7 +85,7 @@ def recency_weights(dates: pd.Series, as_of: str, half_life_days: float) -> np.n
 # ----------------------------------------------------------------------------- fitting
 def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: float = 240.0,
                coach_games: int = 600, calib_games: int = 30, calibrate: bool = True,
-               verbose: bool = True) -> ModelBundle:
+               score_games: int = 150, score_sims: int = 20, verbose: bool = True) -> ModelBundle:
     t0 = time.time()
     log = (lambda *x: print(f"[{time.time() - t0:5.0f}s]", *x)) if verbose else (lambda *x: None)
     seasons = seasons or available_seasons()
@@ -130,6 +131,26 @@ def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: flo
 
         bundle.cm = calibrate_coach(run, cm, verbose=False)
         log(f"coach calibration {bundle.cm.meta['calib']}")
+
+        # Score effects: margin spread must match real errors (matters for spreads and
+        # for how often blowouts send starters to the bench).
+        sc_ids = before["games"].sort_values("date").game_id.iloc[-score_games:].tolist()
+        finals = before["events"][before["events"].game_id.isin(sc_ids)].groupby("game_id").tail(1)
+        actual = (finals.set_index("game_id").home_score - finals.set_index("game_id").away_score)
+        sc_specs = [(g, pregame_inputs(bundle, pregame_spec(season_of[g], g))) for g in sc_ids]
+
+        def run_margin(c):
+            bundle.pm.ctx_coef["lead"] = c
+            m, sd = [], []
+            for g, inp in sc_specs:
+                _, t = simulate_game(bundle, inp, n_sims=score_sims, seed=7)
+                mg = t.home - t.away
+                m.append(mg.mean())
+                sd.append(mg.std())
+            return np.array(m), np.array(sd), actual.loc[[g for g, _ in sc_specs]].to_numpy()
+
+        bundle.pm.ctx_coef["lead"] = calibrate_score_effect(run_margin, verbose=verbose)
+        log(f"score effect {bundle.pm.ctx_coef['lead']:+.2f} log-odds per 10 pts of lead")
     return bundle
 
 
@@ -151,16 +172,28 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
     out: player ids ruled out (removed from the roster; the coach redistributes minutes).
     """
     out = set(out or [])
-    home_ids = [p for p in spec["home_ids"] if p not in out]
-    away_ids = [p for p in spec["away_ids"] if p not in out]
-    ids = home_ids + away_ids
     ex = bundle.exp
     if "game_id" in spec and spec["game_id"] in set(ex.game_id):
         e = ex[ex.game_id == spec["game_id"]].set_index("player_id")
     else:  # future game: latest known expectation per player
         e = ex.sort_values("date").groupby("player_id").tail(1).set_index("player_id")
-    exp_min = np.array([float(e.exp_min.get(p, 10.0)) for p in ids])
+    exp_of = lambda p: float(e.exp_min.get(p, 10.0))
+    home_ids = [p for p in spec["home_ids"] if p not in out]
+    away_ids = [p for p in spec["away_ids"] if p not in out]
+    ids = home_ids + away_ids
+    exp_min = np.array([exp_of(p) for p in ids])
     starter_rate = np.array([float(e.starter_rate.get(p, 0.0)) for p in ids])
+    # Redistribute minutes of ruled-out players to teammates: more to players with room
+    # to play more and of similar size (a big replaces a big).
+    for roster, full in ((home_ids, spec["home_ids"]), (away_ids, spec["away_ids"])):
+        idx = np.array([ids.index(p) for p in roster])
+        for p in [q for q in full if q in out]:
+            m = exp_of(p)
+            room = np.clip(40 - exp_min[idx], 0, None)
+            gap = np.abs(np.array([bundle.size.get(q, 0.0) for q in roster]) - bundle.size.get(p, 0.0))
+            w = room * (0.3 + exp_min[idx] / 36) * np.exp(-1.5 * gap)
+            if w.sum() > 0:
+                exp_min[idx] = np.minimum(exp_min[idx] + m * w / w.sum(), 42)
     for p, m in (exp_overrides or {}).items():
         if p in ids:
             exp_min[ids.index(p)] = m

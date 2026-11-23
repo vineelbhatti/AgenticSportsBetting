@@ -229,7 +229,8 @@ class Engine:
             # Field goal attempt.
             z = kind
             logit = (gp.zone_base[z] + gp.shoot[actor, z] + gp.rim_def[d, ZONE_GROUP[z]].sum()
-                     + (gp.home_adv if off == 0 else 0.0) + gp.shot_ctx[off])
+                     + (gp.home_adv if off == 0 else 0.0) + gp.shot_ctx[off]
+                     + gp.lead_coef * min(max(st.margin(off), -25), 25) / 10)
             made = rng.random() < _sig(logit)
             pts = 3 if THREE[z] else 2
             st.box[actor, S["fga"]] += 1

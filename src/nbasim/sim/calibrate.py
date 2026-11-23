@@ -95,3 +95,22 @@ def calibrate_coach(run_games, cm, grid_role=(0.25, 0.5, 0.75), grid_fb=(0.0, 0.
             if best is None or loss < best[0]:
                 best = (loss, c)
     return best[1]
+
+
+# ----------------------------------------------------------------------------- score effects
+def calibrate_score_effect(run_games, grid=(0.0, -0.05, -0.1, -0.15, -0.2, -0.3), verbose=True):
+    """Pick the score-effect strength (log-odds on shots per 10 points of lead) so the
+    simulated margin spread matches how far real margins land from the simulated mean.
+
+    run_games(lead_coef) -> (sim_mean_margin, sim_sd_margin, actual_margin) arrays.
+    """
+    best = None
+    for c in grid:
+        mean, sd, actual = run_games(c)
+        rmse = float(np.sqrt(np.mean((actual - mean) ** 2)))
+        loss = (float(np.mean(sd)) - rmse) ** 2
+        if verbose:
+            print(f"  lead_coef={c:+.2f}  sim sd={np.mean(sd):5.2f}  actual rmse={rmse:5.2f}")
+        if best is None or loss < best[0]:
+            best = (loss, c)
+    return best[1]
