@@ -12,6 +12,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from nbasim import config
+from nbasim.data.actions import build_tables
 from nbasim.data.fetch import fetch_schedule
 from nbasim.data.parse import load_raw, parse_game
 
@@ -50,6 +51,10 @@ def build(season: str):
         possessions[col] = possessions[col].map(list)
     events.to_parquet(out / "events.parquet", index=False)
     possessions.to_parquet(out / "possessions.parquet", index=False)
+    actions, rebounds, fouls = build_tables(events)
+    actions.to_parquet(out / "actions.parquet", index=False)
+    rebounds.to_parquet(out / "rebounds.parquet", index=False)
+    fouls.to_parquet(out / "fouls.parquet", index=False)
 
     # Game metadata: date, home/away team.
     sched = fetch_schedule(season)
