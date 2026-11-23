@@ -7,6 +7,9 @@ Each "try" in a possession:
   4. outcomes are drawn: make/miss, assist, block, steal, free throws, rebound
 The coach agent is asked for substitutions at dead balls and period breaks.
 All game context (score, fouls, minutes) comes from the simulation itself.
+
+Optional `recorder` (see sim/recorder.py) receives every event for replay/debugging. It
+never draws from the engine's random generator, so results are identical with or without it.
 """
 from __future__ import annotations
 
@@ -47,9 +50,13 @@ class GameState:
 
 
 class Engine:
-    def __init__(self, gp: GameParams, coach, rng: np.random.Generator, endgame=None):
+    def __init__(self, gp: GameParams, coach, rng: np.random.Generator, endgame=None, recorder=None):
         self.gp, self.coach, self.rng, self.endgame = gp, coach, rng, endgame
         self.st = GameState(gp)
+        self.rec = recorder
+        if recorder is not None:
+            recorder.attach(self)
+            coach.recorder = recorder
 
     # ------------------------------------------------------------------ helpers
     def _pick(self, idx, weights):
@@ -88,7 +95,12 @@ class Engine:
         st.box[shooter, S["fta"]] += n
         st.box[shooter, S["ftm"]] += made.sum()
         st.box[shooter, S["pts"]] += made.sum()
-        st.score[off] += int(made.sum())
+        if self.rec:
+            for i, m in enumerate(made):
+                st.score[off] += int(m)
+                self.rec.free_throw(shooter, i + 1, n, bool(m), p=float(gp.ft[shooter]))
+        else:
+            st.score[off] += int(made.sum())
         return not made[-1]
 
     def _rebound(self, off, zone):
@@ -97,11 +109,19 @@ class Engine:
         o, d = st.on[off], st.on[1 - off]
         p_oreb = _sig(gp.oreb_base[zone] + gp.oreb_off[o].sum() - gp.oreb_def[d].sum())
         if rng.random() < p_oreb:
+            who = None
             if rng.random() >= gp.team_reb_share[0]:
-                st.box[self._pick(o, gp.reb_off_w[o]), S["oreb"]] += 1
+                who = self._pick(o, gp.reb_off_w[o])
+                st.box[who, S["oreb"]] += 1
+            if self.rec:
+                self.rec.rebound(who, off, True, p_oreb=float(p_oreb))
             return True
+        who = None
         if rng.random() >= gp.team_reb_share[1]:
-            st.box[self._pick(d, gp.reb_def_w[d]), S["dreb"]] += 1
+            who = self._pick(d, gp.reb_def_w[d])
+            st.box[who, S["dreb"]] += 1
+        if self.rec:
+            self.rec.rebound(who, 1 - off, False, p_oreb=float(p_oreb))
         return False
 
     # ------------------------------------------------------------------ late game
@@ -112,7 +132,10 @@ class Engine:
         self._run_clock(min(st.clock, rng.uniform(1.0, 4.0)))
         dfn = 1 - off
         bonus = self._in_bonus(dfn)
-        self._personal_foul(self._pick(d, gp.fouler[d]), dfn)
+        fouler = self._pick(d, gp.fouler[d])
+        self._personal_foul(fouler, dfn)
+        if self.rec:
+            self.rec.foul(fouler, dfn, "intentional", bonus=bonus)
         self._stoppage("foul")
         if not bonus:
             return True  # side out; they'll foul again
@@ -174,6 +197,8 @@ class Engine:
                 fouler = self._pick(d, gp.fouler[d])
                 bonus = self._in_bonus(dfn)
                 self._personal_foul(fouler, dfn)
+                if self.rec:
+                    self.rec.foul(fouler, dfn, "personal", bonus=bonus)
                 if bonus:
                     self._run_clock(carry)  # the FT trip counts as a full try in the data
                     carry = None
@@ -191,6 +216,8 @@ class Engine:
 
             # Who acts and what they do.
             if rng.random() < gp.team_tov_rate:
+                if self.rec:
+                    self.rec.turnover(None, off, "team (shot clock / violation)")
                 return "tov"  # team turnover (shot clock, 8-second, etc.)
             u = gp.usage[o]
             if self.endgame is not None and self.endgame.is_clutch(st.period, st.clock if st.period >= 4 else 999,
@@ -202,24 +229,36 @@ class Engine:
                 w[:, 3:5] *= self.endgame.three_mult[cell]
             flat = rng.choice(w.size, p=(w / w.sum()).ravel())
             actor, kind = o[flat // w.shape[1]], flat % w.shape[1]
+            if self.rec:
+                self.rec.decision(off, o, w / w.sum(), actor, kind)
 
             if kind == K_TOV:
                 st.box[actor, S["tov"]] += 1
                 p_steal = min(0.95, gp.steal_base * gp.stealer[d].mean())
                 u = rng.random()
                 if u < p_steal:
-                    st.box[self._pick(d, gp.stealer[d]), S["stl"]] += 1
+                    stealer = self._pick(d, gp.stealer[d])
+                    st.box[stealer, S["stl"]] += 1
+                    if self.rec:
+                        self.rec.turnover(actor, off, "steal", stolen_by=stealer)
                     return None  # live ball
                 if u < p_steal + gp.off_foul_share:
                     self._personal_foul(actor, off, counts_for_team=False)
+                    if self.rec:
+                        self.rec.turnover(actor, off, "offensive foul")
+                        self.rec.foul(actor, off, "offensive")
                     return "foul"
+                if self.rec:
+                    self.rec.turnover(actor, off, "bad pass / lost ball / violation")
                 return "tov"
 
             if kind == K_FT:  # shooting foul drawn
                 fouler = self._pick(d, gp.fouler[d])
                 self._personal_foul(fouler, dfn)
-                self._stoppage("foul")
                 n = 3 if rng.random() < gp.p_three_ft else 2
+                if self.rec:
+                    self.rec.foul(fouler, dfn, "shooting", fouled=actor, n_ft=n)
+                self._stoppage("foul")
                 if self._free_throws(actor, n, off):
                     if self._rebound(off, FT_ZONE):
                         second = True
@@ -232,7 +271,8 @@ class Engine:
                      + gp.team_def[dfn, ZONE_GROUP[z]]
                      + (gp.home_adv if off == 0 else 0.0) + gp.shot_ctx[off]
                      + gp.lead_coef * min(max(st.margin(off), -25), 25) / 10)
-            made = rng.random() < _sig(logit)
+            p_make = _sig(logit)
+            made = rng.random() < p_make
             pts = 3 if THREE[z] else 2
             st.box[actor, S["fga"]] += 1
             if THREE[z]:
@@ -243,12 +283,18 @@ class Engine:
                 if THREE[z]:
                     st.box[actor, S["fg3m"]] += 1
                 st.score[off] += pts
+                assister = None
                 if rng.random() < gp.ast_rate[actor, z]:
                     mates = o[o != actor]
-                    st.box[self._pick(mates, gp.passer[mates] * gp.pair_ast[mates, actor]), S["ast"]] += 1
+                    assister = self._pick(mates, gp.passer[mates] * gp.pair_ast[mates, actor])
+                    st.box[assister, S["ast"]] += 1
+                if self.rec:
+                    self.rec.shot(actor, off, int(z), True, float(p_make), assist=assister)
                 if rng.random() < gp.and1[z]:
                     fouler = self._pick(d, gp.fouler[d])
                     self._personal_foul(fouler, dfn)
+                    if self.rec:
+                        self.rec.foul(fouler, dfn, "shooting (and-one)", fouled=actor, n_ft=1)
                     self._stoppage("foul")
                     if self._free_throws(actor, 1, off):
                         if self._rebound(off, FT_ZONE):
@@ -257,8 +303,12 @@ class Engine:
                     return None
                 return "other"  # made basket
             p_blk = min(0.9, gp.block_base[z] * gp.blocker[d].mean())
+            blocker = None
             if rng.random() < p_blk:
-                st.box[self._pick(d, gp.blocker[d]), S["blk"]] += 1
+                blocker = self._pick(d, gp.blocker[d])
+                st.box[blocker, S["blk"]] += 1
+            if self.rec:
+                self.rec.shot(actor, off, int(z), False, float(p_make), block=blocker)
             if self._rebound(off, z):
                 second = True
                 continue
@@ -282,10 +332,16 @@ class Engine:
             else:  # overtime: new jump ball
                 off = int(rng.random() < 0.5)
             while st.clock > 0:
+                if self.rec:
+                    self.rec.possession_start(off)
                 kind = self._possession(off)
+                if self.rec:
+                    self.rec.possession_end()
                 off = 1 - off
                 if kind:
                     self._stoppage(kind)
+            if self.rec:
+                self.rec.period_end()
             if period >= 4 and st.score[0] != st.score[1]:
                 break
             period += 1

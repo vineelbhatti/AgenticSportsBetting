@@ -154,6 +154,8 @@ class LearnedCoach:
             x = self.cmod.timeout_features(st.period, st.clock, margin, opp_run, own_run)
             if self.rng.random() < 1 / (1 + np.exp(-(x @ self.coef[team][2]))):
                 self.timeouts[team] += 1
+                if getattr(self, "recorder", None):
+                    self.recorder.timeout(team)
                 kind = "timeout"
                 break
         for team in (0, 1):
@@ -182,7 +184,10 @@ class LearnedCoach:
             fouls=st.box[on, -2],
             starter=self.starter_rate[on],
             period=st.period, clock=st.clock, margin_abs=margin_abs)
-        outs = on[self.rng.random(len(on)) < 1 / (1 + np.exp(-(X @ self.coef[team][0])))]
+        p_out = 1 / (1 + np.exp(-(X @ self.coef[team][0])))
+        outs = on[self.rng.random(len(on)) < p_out]
+        if getattr(self, "recorder", None):
+            self.recorder.sub_probs(team, on, p_out, kind)
         if len(outs) == 0:
             return
         bench = self._bench(st, team)

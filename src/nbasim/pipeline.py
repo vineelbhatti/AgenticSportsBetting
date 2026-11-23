@@ -282,28 +282,44 @@ def simulate_game(bundle: ModelBundle, inp: dict, n_sims: int = 2000, seed: int 
                   param_uncertainty: bool = True, n_jobs: int = 1):
     """Simulate one game n_sims times. n_jobs > 1 splits the sims across processes."""
     cm = cm or bundle.cm
-    gp = GameParams.build(bundle.pm, bundle.tm, inp["home_ids"], inp["away_ids"], inp["home"], inp["away"],
-                          b2b=inp.get("b2b", (False, False)))
+    gp = game_params(bundle, inp)
     if n_jobs <= 1 or n_sims < 200:
-        return _sim_chunk((gp, cm, bundle.em, inp, n_sims, seed, param_uncertainty))
+        return _sim_chunk((gp, cm, bundle.em, inp, n_sims, seed, param_uncertainty, 0))
     from concurrent.futures import ProcessPoolExecutor
     sizes = [n_sims // n_jobs + (i < n_sims % n_jobs) for i in range(n_jobs)]
-    jobs = [(gp, cm, bundle.em, inp, k, seed * 1000 + i, param_uncertainty) for i, k in enumerate(sizes)]
+    offsets = np.cumsum([0] + sizes[:-1])
+    jobs = [(gp, cm, bundle.em, inp, k, seed, param_uncertainty, int(o)) for k, o in zip(sizes, offsets)]
     with ProcessPoolExecutor(n_jobs) as ex:
         parts = list(ex.map(_sim_chunk, jobs))
-    boxes, teams, offset = [], [], 0
-    for (b, t), k in zip(parts, sizes):
-        boxes.append(b.assign(sim=b.sim + offset))
-        teams.append(t.assign(sim=t.sim + offset))
-        offset += k
-    return pd.concat(boxes, ignore_index=True), pd.concat(teams, ignore_index=True)
+    return pd.concat([b for b, _ in parts], ignore_index=True), pd.concat([t for _, t in parts], ignore_index=True)
+
+
+def game_params(bundle: ModelBundle, inp: dict) -> GameParams:
+    return GameParams.build(bundle.pm, bundle.tm, inp["home_ids"], inp["away_ids"], inp["home"], inp["away"],
+                            b2b=inp.get("b2b", (False, False)))
+
+
+def coach_factory(cm, inp):
+    return lambda g, rng: LearnedCoach(g, cm, inp["starters"], inp["exp_min"], inp["starter_rate"],
+                                       inp["size"], rng, coach_ids=inp.get("coaches", (None, None)))
 
 
 def _sim_chunk(args):
-    gp, cm, em, inp, n, seed, pu = args
-    factory = lambda g, rng: LearnedCoach(g, cm, inp["starters"], inp["exp_min"], inp["starter_rate"],
-                                          inp["size"], rng, coach_ids=inp.get("coaches", (None, None)))
-    return simulate(gp, n_sims=n, seed=seed, coach_factory=factory, endgame=em, param_uncertainty=pu)
+    gp, cm, em, inp, n, seed, pu, offset = args
+    return simulate(gp, n_sims=n, seed=seed, coach_factory=coach_factory(cm, inp), endgame=em,
+                    param_uncertainty=pu, sim_offset=offset)
+
+
+def replay_game(bundle: ModelBundle, inp: dict, seed: int, sim: int, game_info: dict, roster: list[dict],
+                shot_locations=None) -> dict:
+    """Re-play simulated game `sim` of a run with `seed`, with the event recorder attached.
+    Gives exactly the game that the Monte Carlo run produced for that sim."""
+    from nbasim.sim.recorder import GameRecorder
+    from nbasim.sim.run import play_one
+    gp = game_params(bundle, inp)
+    rec = GameRecorder(seed, sim, game_info, roster, shot_locations)
+    play_one(gp, seed, sim, coach_factory(bundle.cm, inp), bundle.em, True, recorder=rec)
+    return rec.to_dict()
 
 
 def pregame_spec(season: str, game_id: str) -> dict:
