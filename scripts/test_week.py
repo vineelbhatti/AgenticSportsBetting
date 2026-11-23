@@ -59,6 +59,8 @@ def main():
     ap.add_argument("--seasons", nargs="+", default=["2025-26", "2026-27"])
     ap.add_argument("--bundle", help="reuse a saved bundle fit as of --start")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--half-life", type=float, default=120.0)
+    ap.add_argument("--tag", default="", help="suffix for output folder / bundle name")
     a = ap.parse_args()
     t0 = time.time()
 
@@ -66,8 +68,8 @@ def main():
         bundle = ModelBundle.load(a.bundle)
         assert bundle.as_of == a.start, "bundle must be fit as of the test start"
     else:
-        bundle = fit_bundle(a.start, seasons=a.seasons, half_life_days=120, score_effect=-0.05)
-        print("saved", bundle.save(config.DATA_DIR / "models" / f"bundle_{a.start}_week.pkl"))
+        bundle = fit_bundle(a.start, seasons=a.seasons, half_life_days=a.half_life, score_effect=-0.05)
+        print("saved", bundle.save(config.DATA_DIR / "models" / f"bundle_{a.start}_week{a.tag}.pkl"))
 
     directory = player_directory(a.seasons)
     abbr = directory.drop_duplicates("team_id").set_index("team_id").team
@@ -128,7 +130,7 @@ def main():
         print(f"  {g.date} {matchup:8s} out={len(out)} questionable={len(unc)}  ({time.time() - t0:.0f}s)")
 
     r = pd.DataFrame(rows)
-    out_dir = config.DATA_DIR / "backtests" / f"week_{a.start}"
+    out_dir = config.DATA_DIR / "backtests" / f"week_{a.start}{a.tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
     r.to_csv(out_dir / "all_player_stats.csv", index=False)
 

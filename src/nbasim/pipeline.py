@@ -33,6 +33,13 @@ from nbasim.sim.params import GameParams
 from nbasim.sim.run import simulate
 
 TABLES = ("events", "actions", "rebounds", "fouls", "possessions")
+# Only the columns the models use (memory: lineup lists are the bulk of each table).
+COLUMNS = {
+    "events": ["game_id", "period", "t", "clock", "event", "subtype", "team_id", "player_id", "made",
+               "steal_id", "home_score", "away_score", "home_on", "away_on", "home_id", "away_id"],
+    "possessions": ["game_id", "poss_id", "period", "t_start", "t_end", "off_team", "def_team",
+                    "margin_start", "points"],
+}
 
 
 @dataclass
@@ -67,13 +74,17 @@ def available_seasons() -> list[str]:
     return [s for s in config.SEASONS if (config.PROCESSED_DIR / s / "games.parquet").exists()]
 
 
-def load_tables(seasons: list[str]) -> dict[str, pd.DataFrame]:
+def load_tables(seasons: list[str], event_seasons: int = 2) -> dict[str, pd.DataFrame]:
+    """event_seasons: the raw events table is large and only needed for recent games (coach
+    model), so it is loaded for the last `event_seasons` seasons only."""
     out = {}
     games = pd.concat([pd.read_parquet(config.PROCESSED_DIR / s / "games.parquet") for s in seasons])
     out["games"] = games
     dates = games.set_index("game_id").date
     for t in TABLES:
-        df = pd.concat([pd.read_parquet(config.PROCESSED_DIR / s / f"{t}.parquet") for s in seasons],
+        use = seasons[-event_seasons:] if t == "events" else seasons
+        cols = COLUMNS.get(t)
+        df = pd.concat([pd.read_parquet(config.PROCESSED_DIR / s / f"{t}.parquet", columns=cols) for s in use],
                        ignore_index=True)
         df["date"] = df.game_id.map(dates)
         out[t] = df
