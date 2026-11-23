@@ -1,0 +1,243 @@
+"""Possession-by-possession game engine.
+
+Each "try" in a possession:
+  1. clock runs (duration depends on team pace and whether it's a second chance)
+  2. the defense may commit a non-shooting foul (bonus -> free throws)
+  3. the offense's players decide: who acts and what they do (shot zone / turnover / draw foul)
+  4. outcomes are drawn: make/miss, assist, block, steal, free throws, rebound
+The coach agent is asked for substitutions at dead balls and period breaks.
+All game context (score, fouls, minutes) comes from the simulation itself.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from nbasim.model.player import KINDS
+from nbasim.sim.params import GameParams
+
+STATS = ["pts", "fgm", "fga", "fg3m", "fg3a", "ftm", "fta", "oreb", "dreb",
+         "ast", "stl", "blk", "tov", "pf", "sec"]
+S = {s: i for i, s in enumerate(STATS)}
+ZONE_GROUP = np.array([0, 0, 1, 2, 2])  # rim, paint, mid, corner3, above3
+THREE = np.array([False, False, False, True, True])
+K_TOV, K_FT = KINDS.index("tov"), KINDS.index("ft_trip")
+FT_ZONE = 5
+
+
+def _sig(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+class GameState:
+    def __init__(self, gp: GameParams):
+        n = len(gp.ids)
+        self.box = np.zeros((n, len(STATS)))
+        self.score = np.zeros(2, dtype=int)
+        self.on = [None, None]             # arrays of 5 local indices per team
+        self.period = 1
+        self.clock = 720.0
+        self.team_fouls = np.zeros(2, dtype=int)
+        self.late_fouls = np.zeros(2, dtype=int)  # fouls in the last 2 min of the period
+        self.stint_start = np.full(n, np.nan)     # game-seconds when current stint began
+        self.elapsed = 0.0
+        self.out = np.zeros(n, dtype=bool)        # unavailable (fouled out / injured)
+
+    def margin(self, team):
+        return int(self.score[team] - self.score[1 - team])
+
+
+class Engine:
+    def __init__(self, gp: GameParams, coach, rng: np.random.Generator):
+        self.gp, self.coach, self.rng = gp, coach, rng
+        self.st = GameState(gp)
+
+    # ------------------------------------------------------------------ helpers
+    def _pick(self, idx, weights):
+        w = np.asarray(weights, dtype=float)
+        return idx[self.rng.choice(len(idx), p=w / w.sum())]
+
+    def _run_clock(self, dt):
+        st = self.st
+        dt = min(dt, st.clock)
+        st.clock -= dt
+        st.elapsed += dt
+        for t in (0, 1):
+            st.box[st.on[t], S["sec"]] += dt
+
+    def _personal_foul(self, p, team, counts_for_team=True):
+        st = self.st
+        st.box[p, S["pf"]] += 1
+        if counts_for_team:
+            st.team_fouls[team] += 1
+            if st.clock <= 120:
+                st.late_fouls[team] += 1
+        if st.box[p, S["pf"]] >= 6:
+            st.out[p] = True
+            self.coach.forced_sub(self.st, team, p)
+
+    def _in_bonus(self, def_team):
+        """Would the next defensive foul give free throws? (5th team foul of the period,
+        or 2nd foul inside the last two minutes.)"""
+        st = self.st
+        return st.team_fouls[def_team] >= 4 or (st.clock <= 120 and st.late_fouls[def_team] >= 1)
+
+    def _free_throws(self, shooter, n, off):
+        """Shoot n free throws. Returns True if the last one was missed (live rebound)."""
+        gp, st = self.gp, self.st
+        made = self.rng.random(n) < gp.ft[shooter]
+        st.box[shooter, S["fta"]] += n
+        st.box[shooter, S["ftm"]] += made.sum()
+        st.box[shooter, S["pts"]] += made.sum()
+        st.score[off] += int(made.sum())
+        return not made[-1]
+
+    def _rebound(self, off, zone):
+        """Returns True if the offense keeps the ball."""
+        gp, st, rng = self.gp, self.st, self.rng
+        o, d = st.on[off], st.on[1 - off]
+        p_oreb = _sig(gp.oreb_base[zone] + gp.oreb_off[o].sum() - gp.oreb_def[d].sum())
+        if rng.random() < p_oreb:
+            if rng.random() >= gp.team_reb_share[0]:
+                st.box[self._pick(o, gp.reb_off_w[o]), S["oreb"]] += 1
+            return True
+        if rng.random() >= gp.team_reb_share[1]:
+            st.box[self._pick(d, gp.reb_def_w[d]), S["dreb"]] += 1
+        return False
+
+    # ------------------------------------------------------------------ possession
+    def _possession(self, off):
+        """Play one possession for team `off`. Returns (dead_ball_after)."""
+        gp, st, rng = self.gp, self.st, self.rng
+        second = False
+        carry = None  # time left in a try that was interrupted by a non-shooting foul
+        while True:
+            if st.clock <= 0:
+                return True
+            if carry is not None:
+                dt, carry = carry, None
+            else:
+                pool = gp.dur_second if second else gp.dur_new
+                dt = pool[rng.integers(len(pool))] * gp.pace[off]
+            if dt >= st.clock:
+                if st.clock < 1.0:  # no time for a real shot
+                    self._run_clock(st.clock)
+                    return True
+                dt = st.clock - rng.uniform(0, min(st.clock, 2.0))  # last-shot possession
+            o, d = st.on[off], st.on[1 - off]
+            dfn = 1 - off
+
+            # Non-shooting defensive foul during the try. (Measured try durations already
+            # include the time around these fouls, so the try just resumes afterwards.)
+            if rng.random() < gp.nsf_rate:
+                u = rng.random()
+                self._run_clock(u * dt)
+                carry = (1 - u) * dt
+                fouler = self._pick(d, gp.fouler[d])
+                bonus = self._in_bonus(dfn)
+                self._personal_foul(fouler, dfn)
+                if bonus:
+                    self._run_clock(carry)  # the FT trip counts as a full try in the data
+                    carry = None
+                    fouled = self._pick(o, gp.usage[o])
+                    if self._free_throws(fouled, 2, off):
+                        if self._rebound(off, FT_ZONE):
+                            second = True
+                            continue
+                        return False
+                    return True
+                self.coach.dead_ball(st, self)  # side out, chance to sub
+                continue
+
+            self._run_clock(dt)
+
+            # Who acts and what they do.
+            if rng.random() < gp.team_tov_rate:
+                return True  # team turnover (shot clock, 8-second, etc.)
+            w = gp.usage[o][:, None] * gp.mix[o]
+            flat = rng.choice(w.size, p=(w / w.sum()).ravel())
+            actor, kind = o[flat // w.shape[1]], flat % w.shape[1]
+
+            if kind == K_TOV:
+                st.box[actor, S["tov"]] += 1
+                p_steal = min(0.95, gp.steal_base * gp.stealer[d].mean())
+                u = rng.random()
+                if u < p_steal:
+                    st.box[self._pick(d, gp.stealer[d]), S["stl"]] += 1
+                    return False  # live ball
+                if u < p_steal + gp.off_foul_share:
+                    self._personal_foul(actor, off, counts_for_team=False)
+                return True
+
+            if kind == K_FT:  # shooting foul drawn
+                fouler = self._pick(d, gp.fouler[d])
+                self._personal_foul(fouler, dfn)
+                n = 3 if rng.random() < gp.p_three_ft else 2
+                if self._free_throws(actor, n, off):
+                    if self._rebound(off, FT_ZONE):
+                        second = True
+                        continue
+                    return False
+                return True
+
+            # Field goal attempt.
+            z = kind
+            logit = (gp.zone_base[z] + gp.shoot[actor, z] + gp.rim_def[d, ZONE_GROUP[z]].sum()
+                     + (gp.home_adv if off == 0 else -gp.home_adv))
+            made = rng.random() < _sig(logit)
+            pts = 3 if THREE[z] else 2
+            st.box[actor, S["fga"]] += 1
+            if THREE[z]:
+                st.box[actor, S["fg3a"]] += 1
+            if made:
+                st.box[actor, S["fgm"]] += 1
+                st.box[actor, S["pts"]] += pts
+                if THREE[z]:
+                    st.box[actor, S["fg3m"]] += 1
+                st.score[off] += pts
+                if rng.random() < gp.ast_rate[actor, z]:
+                    mates = o[o != actor]
+                    st.box[self._pick(mates, gp.passer[mates]), S["ast"]] += 1
+                if rng.random() < gp.and1[z]:
+                    fouler = self._pick(d, gp.fouler[d])
+                    self._personal_foul(fouler, dfn)
+                    if self._free_throws(actor, 1, off):
+                        if self._rebound(off, FT_ZONE):
+                            second = True
+                            continue
+                        return False
+                    return True
+                return st.clock <= 120  # made FG is only a sub chance late in periods
+            p_blk = min(0.9, gp.block_base[z] * gp.blocker[d].mean())
+            if rng.random() < p_blk:
+                st.box[self._pick(d, gp.blocker[d]), S["blk"]] += 1
+            if self._rebound(off, z):
+                second = True
+                continue
+            return False
+
+    # ------------------------------------------------------------------ game
+    def play(self) -> GameState:
+        st, rng = self.st, self.rng
+        tip_winner = int(rng.random() < 0.5)
+        period = 1
+        while True:
+            st.period = period
+            st.clock = 720.0 if period <= 4 else 300.0
+            st.team_fouls[:] = 0
+            st.late_fouls[:] = 0
+            self.coach.period_start(st, self)
+            if period in (1, 4):
+                off = tip_winner
+            elif period in (2, 3):
+                off = 1 - tip_winner
+            else:  # overtime: new jump ball
+                off = int(rng.random() < 0.5)
+            while st.clock > 0:
+                dead = self._possession(off)
+                off = 1 - off
+                if dead and st.clock > 0:
+                    self.coach.dead_ball(st, self)
+            if period >= 4 and st.score[0] != st.score[1]:
+                break
+            period += 1
+        return st

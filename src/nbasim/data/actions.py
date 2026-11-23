@@ -42,6 +42,7 @@ def _game_tables(g: pd.DataFrame):
     cur_period = None
     used_ft = set()  # FT rows already attached to an and-1
     last_miss = None  # (row index, zone or 'ft') of the last live-ball miss
+    last_foul = (None, None, None)  # (t, fouling team, subtype)
     n = len(g)
 
     def state(row, off):
@@ -73,13 +74,19 @@ def _game_tables(g: pd.DataFrame):
         if e == "foul":
             if row.subtype in TEAM_FOUL_TYPES and row.team_id in team_fouls:
                 team_fouls[int(row.team_id)] += 1
-            if row.subtype in PERSONAL_FOUL_TYPES and pd.notna(row.player_id):
+            if row.team_id in team_fouls:
+                last_foul = (float(row.t), int(row.team_id), row.subtype)
+            if row.subtype in PERSONAL_FOUL_TYPES and pd.notna(row.player_id) and row.team_id in team_fouls:
                 pid = int(row.player_id)
-                player_fouls[pid] = player_fouls.get(pid, 0) + 1
-                fouls.append(dict(game_id=row.game_id, period=int(row.period), clock=float(row.clock),
-                                  t=float(row.t), player_id=pid, team_id=int(row.team_id),
-                                  subtype=row.subtype, foul_num=player_fouls[pid],
-                                  offensive=row.subtype in ("Offensive", "Offensive Charge")))
+                offensive = row.subtype in ("Offensive", "Offensive Charge")
+                fouler_team = int(row.team_id)
+                off = fouler_team if offensive else (away if fouler_team == home else home)
+                f = state(row, off)
+                # state() already counted this foul; store the count before it.
+                f.update(player_id=pid, team_id=fouler_team, subtype=row.subtype,
+                         foul_num=player_fouls.get(pid, 0) + 1, offensive=offensive)
+                player_fouls[pid] = f["foul_num"]
+                fouls.append(f)
             continue
 
         if e == "fga" and pd.notna(row.off_team):
@@ -121,8 +128,11 @@ def _game_tables(g: pd.DataFrame):
                         if r2.ft_num == r2.ft_of:
                             break
                 a = state(row, row.team_id)
+                ft, ftm, fst = last_foul
+                foul_type = fst if (ft is not None and abs(ft - row.t) < 1 and ftm != row.team_id) else None
                 a.update(kind="ft_trip", zone=None, actor=_int(row.player_id), made=None,
-                         ft_of=int(row.ft_of), ft_made=int(sum(bool(t.made) for t in trip)))
+                         ft_of=int(row.ft_of), ft_made=int(sum(bool(t.made) for t in trip)),
+                         foul_type=foul_type, shooting=foul_type == "Shooting" or int(row.ft_of) == 3)
                 actions.append(a)
             # Only a miss on the last free throw is a live rebound.
             last_miss = (i, "ft") if (not row.made and row.ft_num == row.ft_of) else None

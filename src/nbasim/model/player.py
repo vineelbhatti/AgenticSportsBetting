@@ -124,13 +124,17 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     credited = a.actor.notna().to_numpy()
     actor = np.array([lookup.get(int(x), -1) if pd.notna(x) else -1 for x in a.actor])
     ok = credited & (actor >= 0) & (actor[:, None] == off).any(axis=1) if len(a) else credited
-    usage, u_shape, u_rate = mm_choice_weights(actor[ok], off[ok], P, cfg["usage_prior"])
+    # Bonus free throws (non-shooting fouls) are simulated separately by the engine,
+    # so they don't count as a player "decision" here.
+    bonus_trip = ((a.kind == "ft_trip") & ~a.get("shooting", pd.Series(True, index=a.index)).fillna(True).astype(bool)).to_numpy()
+    dec = ok & ~bonus_trip
+    usage, u_shape, u_rate = mm_choice_weights(actor[dec], off[dec], P, cfg["usage_prior"])
     team_tov_rate = float((~credited).mean())
 
     # ----- mix: what they do when they act
     kind_idx = a.kind_name.map({k: i for i, k in enumerate(KINDS)}).to_numpy()
     counts = np.zeros((P, K))
-    np.add.at(counts, (actor[ok], kind_idx[ok]), 1)
+    np.add.at(counts, (actor[dec], kind_idx[dec]), 1)
     league_mix = counts.sum(0) / counts.sum()
     mix_post = counts + cfg["mix_strength"] * league_mix
     mix = mix_post / mix_post.sum(1, keepdims=True)
