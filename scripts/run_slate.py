@@ -5,8 +5,9 @@
     python scripts/run_slate.py --fit                                                  # fit models as of the date first
 
 For each game: rosters from recent games (trades handled), starters = most frequent recent
-starters, back-to-backs detected from yesterday's schedule, players passed with --out removed
-(their minutes are redistributed). Writes data/slates/<date>/:
+starters, back-to-backs detected from yesterday's schedule. The official NBA injury report is
+read automatically: Out players are removed (their minutes are redistributed), Questionable /
+Doubtful / Probable players play in a matching share of sims. --out adds manual removals. Writes data/slates/<date>/:
     <AWAY>_at_<HOME>.parquet   one row per sim per player (+ team scores)
     players.csv                per-player means and 10th/50th/90th percentiles
     games.csv                  win %, margin, total per game
@@ -19,7 +20,8 @@ import pandas as pd
 from nba_api.stats.endpoints import scoreboardv2
 
 from nbasim import config
-from nbasim.pipeline import ModelBundle, fit_bundle, pregame_inputs, simulate_game, spec_for_matchup
+from nbasim.data.injuries import ET, latest_report
+from nbasim.pipeline import ModelBundle, fit_bundle, simulate_with_availability, spec_for_matchup
 from nbasim.report import player_directory, player_summary, team_summary
 
 
@@ -36,6 +38,8 @@ def main():
     ap.add_argument("--sims", type=int, default=5000)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--out", action="append", default=[], help="player ruled out (repeatable)")
+    ap.add_argument("--no-injuries", action="store_true", help="skip the official injury report")
+    ap.add_argument("--report-time", help="use the injury report as of this ET time, e.g. 17:00 (default: latest)")
     a = ap.parse_args()
 
     if a.fit:
@@ -58,6 +62,22 @@ def main():
             raise SystemExit(f"unknown player: {n}")
         out_ids.append(int(hit[0]))
 
+    # Official injury report: Out -> removed; Questionable etc. -> sampled per sim.
+    report = None
+    if not a.no_injuries:
+        now = None
+        if a.report_time:
+            now = dt.datetime.fromisoformat(f"{a.date}T{a.report_time}").replace(tzinfo=ET)
+        elif a.date != dt.date.today().isoformat():
+            now = dt.datetime.fromisoformat(f"{a.date}T18:00").replace(tzinfo=ET)
+        found = latest_report(names, now)
+        if found:
+            report, url = found
+            report = report[report.date == pd.Timestamp(a.date).strftime("%m/%d/%Y")]
+            print(f"injury report: {url.rsplit('/', 1)[1]} ({len(report)} players for {a.date})")
+        else:
+            print("WARNING: no injury report found; only --out players are removed")
+
     games = schedule(a.date)
     yesterday = (pd.Timestamp(a.date) - pd.Timedelta(days=1)).date().isoformat()
     played_yesterday = set(schedule(yesterday)[["HOME_TEAM_ID", "VISITOR_TEAM_ID"]].to_numpy().ravel())
@@ -70,8 +90,13 @@ def main():
         home, away = int(g.HOME_TEAM_ID), int(g.VISITOR_TEAM_ID)
         b2b = (home in played_yesterday, away in played_yesterday)
         spec = spec_for_matchup(bundle, home, away, before=a.date, b2b=b2b)
-        inp = pregame_inputs(bundle, spec, out=out_ids)
-        box, teams = simulate_game(bundle, inp, n_sims=a.sims, n_jobs=a.jobs)
+        game_out, uncertain = list(out_ids), {}
+        if report is not None:
+            r = report[report.team_id.isin([home, away]) & report.player_id.notna()]
+            game_out += [int(p) for p in r[r.play_prob == 0].player_id]
+            uncertain = {int(p): q for p, q in zip(r.player_id, r.play_prob) if 0 < q < 1}
+        box, teams = simulate_with_availability(bundle, spec, out=game_out, uncertain=uncertain,
+                                                n_sims=a.sims, n_jobs=a.jobs)
         label = f"{abbr.get(away, away)}_at_{abbr.get(home, home)}"
         box.merge(teams, on="sim").to_parquet(folder / f"{label}.parquet", index=False)
         ps = player_summary(box, names)
@@ -79,7 +104,10 @@ def main():
         ps["team"] = ps.team.map({"home": abbr.get(home, home), "away": abbr.get(away, away)})
         players.append(ps)
         ts = team_summary(teams)
+        listed = lambda ids: ", ".join(names.name.get(p, str(p)) for p in ids if p in spec["home_ids"] + spec["away_ids"])
         game_rows.append({"game": label, "tip": g.GAME_STATUS_TEXT, "home b2b": b2b[0], "away b2b": b2b[1],
+                          "out": listed(game_out),
+                          "uncertain": ", ".join(f"{names.name.get(p, p)} ({q:.0%})" for p, q in uncertain.items()),
                           **ts.to_dict()})
         print(f"  {label:12s} home win {ts['home win %']:5.1f}%  margin {ts['mean margin (home)']:+5.1f}  "
               f"total {ts['mean total']:6.1f}   ({time.time() - t0:.0f}s)")

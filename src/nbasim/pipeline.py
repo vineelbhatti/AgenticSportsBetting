@@ -317,3 +317,26 @@ def spec_for_matchup(bundle: ModelBundle, home: int, away: int, before: str | No
     a_ids, a_st = recent_roster(bundle, away, before)
     return dict(home=home, away=away, home_ids=h_ids, away_ids=a_ids, b2b=b2b,
                 starters=[[h_ids.index(p) for p in h_st], [len(h_ids) + a_ids.index(p) for p in a_st]])
+
+
+def simulate_with_availability(bundle: ModelBundle, spec: dict, out=(), uncertain: dict | None = None,
+                               n_sims: int = 2000, seed: int = 0, n_jobs: int = 1):
+    """Pre-game availability as a source of variance: each player in `uncertain`
+    ({player_id: P(plays)}) plays in each sim with that probability. Sims are grouped by
+    availability pattern and each group is simulated with the right roster.
+    Players who sit out a sim have no row in it (props on them are void there)."""
+    uncertain = {p: q for p, q in (uncertain or {}).items()
+                 if p in spec["home_ids"] + spec["away_ids"] and p not in out}
+    rng = np.random.default_rng(seed)
+    unc = list(uncertain)
+    plays = rng.random((n_sims, len(unc))) < np.array([uncertain[p] for p in unc]) if unc else np.ones((n_sims, 0), bool)
+    patterns, counts = np.unique(plays, axis=0, return_counts=True) if unc else (np.ones((1, 0), bool), [n_sims])
+    boxes, teams, offset = [], [], 0
+    for k, (pat, cnt) in enumerate(zip(patterns, counts)):
+        sit = [p for p, on in zip(unc, pat) if not on]
+        inp = pregame_inputs(bundle, spec, out=list(out) + sit)
+        b, t = simulate_game(bundle, inp, n_sims=int(cnt), seed=seed * 7919 + k, n_jobs=n_jobs if cnt >= 200 else 1)
+        boxes.append(b.assign(sim=b.sim + offset))
+        teams.append(t.assign(sim=t.sim + offset))
+        offset += int(cnt)
+    return pd.concat(boxes, ignore_index=True), pd.concat(teams, ignore_index=True)

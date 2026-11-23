@@ -13,7 +13,7 @@ def player_directory(seasons: list[str]) -> pd.DataFrame:
     """player_id -> name, team_id, team abbreviation (latest seen)."""
     rows = []
     for s in seasons:
-        for p in sorted((config.RAW_DIR / s / "box").glob("*.parquet"))[-400:]:
+        for p in sorted((config.RAW_DIR / s / "box").glob("*.parquet")):
             rows.append(pd.read_parquet(p, columns=["personId", "firstName", "familyName", "teamId", "teamTricode"]))
     d = pd.concat(rows).drop_duplicates("personId", keep="last")
     d["name"] = d.firstName + " " + d.familyName
@@ -38,6 +38,7 @@ def player_summary(box: pd.DataFrame, names: pd.DataFrame | None = None) -> pd.D
     """Mean and 10th/50th/90th percentiles per player for the main prop stats."""
     g = box.groupby("player_id")
     out = pd.DataFrame({"team": g.team.first().map({0: "home", 1: "away"})})
+    out["plays %"] = (g.sim.nunique() / box.sim.nunique() * 100).round(0)  # < 100 if questionable
     for s in PROP_STATS:
         out[s] = g[s].mean().round(1 if s != "min" else 1)
     for s in ["pts", "reb", "ast", "fg3m"]:
@@ -53,12 +54,15 @@ def prob(box: pd.DataFrame, *conds) -> float:
 
     prob(box, (pid, "pts", ">", 27.5))                                  single prop
     prob(box, (pid, "pts", ">", 27.5), (pid2, "reb", ">", 9.5))         same-game parlay
-    Use player_id "home"/"away" with stat "score", or "total"/"margin" with stat None.
+
+    Sims where any listed player didn't play are dropped (books void those legs).
     """
-    sims = box.sim.unique()
+    sims = pd.Index(box.sim.unique())
+    for who, _, _, _ in conds:
+        sims = sims.intersection(box.loc[box.player_id == who, "sim"].unique())
     ok = pd.Series(True, index=sims)
     for who, stat, op, line in conds:
-        s = box[box.player_id == who].set_index("sim")[stat].reindex(sims, fill_value=0)
+        s = box[box.player_id == who].set_index("sim")[stat].reindex(sims)
         hit = s > line if op == ">" else s < line
         ok &= hit
-    return float(ok.mean())
+    return float(ok.mean()) if len(ok) else float("nan")
