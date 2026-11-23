@@ -17,6 +17,7 @@ def mm_choice_weights(
     prior_shape: float = 3.0,
     iters: int = 200,
     tol: float = 1e-7,
+    weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Estimate "who gets chosen" weights from repeated choices among small groups.
 
@@ -26,22 +27,26 @@ def mm_choice_weights(
     with a Gamma(prior_shape, prior_shape) prior on each w (mean 1), fit by the
     MM algorithm. Players with no data stay near 1 (league average).
 
+    `weights` (optional, per row) down-weights older events.
     Returns weights, plus posterior Gamma (shape, rate) for sampling uncertainty.
     """
     a = prior_shape
-    counts = np.bincount(chosen, minlength=n_items).astype(float)
+    rw = np.ones(len(chosen)) if weights is None else np.asarray(weights, dtype=float)
+    counts = np.bincount(chosen, weights=rw, minlength=n_items).astype(float)
     w = np.ones(n_items)
     flat = options.ravel()
+    if len(chosen) == 0:
+        return w, counts + a, np.full(n_items, a)
     for _ in range(iters):
         group_sum = w[options].sum(axis=1)
-        exposure = np.bincount(flat, weights=np.repeat(1.0 / group_sum, options.shape[1]), minlength=n_items)
+        exposure = np.bincount(flat, weights=np.repeat(rw / group_sum, options.shape[1]), minlength=n_items)
         w_new = (counts + a - 1) / (exposure + a)
         if np.max(np.abs(w_new - w) / w) < tol:
             w = w_new
             break
         w = w_new
     group_sum = w[options].sum(axis=1)
-    exposure = np.bincount(flat, weights=np.repeat(1.0 / group_sum, options.shape[1]), minlength=n_items)
+    exposure = np.bincount(flat, weights=np.repeat(rw / group_sum, options.shape[1]), minlength=n_items)
     return w, counts + a, exposure + a
 
 

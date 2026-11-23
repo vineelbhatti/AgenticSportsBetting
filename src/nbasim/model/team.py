@@ -51,8 +51,11 @@ def fit_team_model(actions: pd.DataFrame, fouls: pd.DataFrame, strength: float =
     scale = full.dt.sum() / implied
     dur_new, dur_second = dur_new * scale, dur_second * scale
 
+    a["w"] = a["w"] if "w" in a else 1.0
+    a["wdt"] = a.dt * a.w
+
     def factors(col):
-        g = a[~a.second].groupby(col).dt.agg(["sum", "count"])
+        g = a[~a.second].groupby(col)[["wdt", "w"]].sum().rename(columns={"wdt": "sum", "w": "count"})
         league = dur_new.mean()
         # Shrink: pseudo-observations at league pace.
         f = (g["sum"] + strength * league) / ((g["count"] + strength) * league)

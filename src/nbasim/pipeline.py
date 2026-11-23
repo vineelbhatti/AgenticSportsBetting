@@ -1,0 +1,195 @@
+"""End-to-end pipeline: fit every model as of a date, then simulate games from
+pre-game information only.
+
+    bundle = fit_bundle("2022-02-15")
+    spec = pregame_spec(bundle, season, game_id)        # historical game (backtest)
+    box, teams = simulate_game(bundle, spec, n_sims=2000)
+
+Only data from before `as_of` is used, so backtests have no look-ahead.
+"""
+from __future__ import annotations
+
+import pickle
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from nbasim import config
+from nbasim.data.minutes import expected_minutes, load_box_minutes
+from nbasim.model.coach import CoachModel, fit_coach_model
+from nbasim.model.endgame import EndgameModel, fit_endgame_model
+from nbasim.model.player import PlayerModel, fit_player_model
+from nbasim.model.team import TeamModel, fit_team_model
+from nbasim.sim.calibrate import calibrate_coach, calibrate_pace, real_possessions_per_game
+from nbasim.sim.coach import LearnedCoach
+from nbasim.sim.games import game_spec
+from nbasim.sim.params import GameParams
+from nbasim.sim.run import simulate
+
+TABLES = ("events", "actions", "rebounds", "fouls", "possessions")
+
+
+@dataclass
+class ModelBundle:
+    as_of: str
+    pm: PlayerModel
+    tm: TeamModel
+    cm: CoachModel
+    em: EndgameModel
+    exp: pd.DataFrame          # expected minutes per (game, player), pre-game only
+    size: dict
+    meta: dict = field(default_factory=dict)
+
+    def save(self, path: Path | None = None) -> Path:
+        path = path or config.DATA_DIR / "models" / f"bundle_{self.as_of}.pkl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as f:
+            pickle.dump(self, f)
+        return path
+
+    @staticmethod
+    def load(path: Path) -> "ModelBundle":
+        with open(path, "rb") as f:
+            return pickle.load(f)
+
+
+# ----------------------------------------------------------------------------- data
+def available_seasons() -> list[str]:
+    return [s for s in config.SEASONS if (config.PROCESSED_DIR / s / "games.parquet").exists()]
+
+
+def load_tables(seasons: list[str]) -> dict[str, pd.DataFrame]:
+    out = {}
+    games = pd.concat([pd.read_parquet(config.PROCESSED_DIR / s / "games.parquet") for s in seasons])
+    out["games"] = games
+    dates = games.set_index("game_id").date
+    for t in TABLES:
+        df = pd.concat([pd.read_parquet(config.PROCESSED_DIR / s / f"{t}.parquet") for s in seasons],
+                       ignore_index=True)
+        df["date"] = df.game_id.map(dates)
+        out[t] = df
+    return out
+
+
+def recency_weights(dates: pd.Series, as_of: str, half_life_days: float) -> np.ndarray:
+    age = (pd.Timestamp(as_of) - pd.to_datetime(dates)).dt.days.to_numpy(float)
+    return 0.5 ** (np.maximum(age, 0) / half_life_days)
+
+
+# ----------------------------------------------------------------------------- fitting
+def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: float = 240.0,
+               coach_games: int = 600, calib_games: int = 30, calibrate: bool = True,
+               verbose: bool = True) -> ModelBundle:
+    t0 = time.time()
+    log = (lambda *x: print(f"[{time.time() - t0:5.0f}s]", *x)) if verbose else (lambda *x: None)
+    seasons = seasons or available_seasons()
+    T = load_tables(seasons)
+    before = {k: v[v.date < as_of] for k, v in T.items()}
+    if before["games"].empty:
+        raise ValueError(f"no games before {as_of}")
+    for k in ("actions", "rebounds"):
+        before[k] = before[k].assign(w=recency_weights(before[k].date, as_of, half_life_days))
+    log(f"fitting on {before['games'].game_id.nunique()} games before {as_of} ({', '.join(seasons)})")
+
+    pm = fit_player_model(before["actions"], before["rebounds"])
+    log("player model done")
+    tm = fit_team_model(before["actions"], before["fouls"])
+    em = fit_endgame_model(before["possessions"], before["actions"], before["fouls"],
+                           dict(zip(pm.players.tolist(), pm.ft)))
+    log("team + endgame models done")
+
+    box = pd.concat([load_box_minutes(s) for s in seasons], ignore_index=True)
+    exp = expected_minutes(box)  # uses only prior games for each row
+    size = dict(zip(pm.players.tolist(), np.log(pm.reb_def_w)))
+    recent_games = before["games"].sort_values("date").game_id.iloc[-coach_games:]
+    ev = before["events"][before["events"].game_id.isin(recent_games)]
+    cm = fit_coach_model(ev, exp[exp.game_id.isin(recent_games)], size)
+    log(f"coach model done ({cm.meta['n_games']} games)")
+
+    bundle = ModelBundle(as_of, pm, tm, cm, em, exp, size, meta=dict(seasons=seasons, half_life=half_life_days))
+    if calibrate:
+        cal_ids = before["games"].sort_values("date").game_id.iloc[-calib_games:].tolist()
+        season_of = before["games"].set_index("game_id").season
+        specs = [game_spec(season_of[g], g) for g in cal_ids]
+        f = calibrate_pace(pm, tm, specs, real_possessions_per_game(
+            before["possessions"][before["possessions"].game_id.isin(recent_games)]))
+        log(f"pace calibration x{f:.3f}")
+
+        def run(c):
+            rows = [_sim_minutes(bundle, c, s, sims=8) for s in specs]
+            r = pd.concat(rows)
+            return r.sim_mean.to_numpy(), r.sim_sd.to_numpy(), r.actual.to_numpy(), r.exp_min.to_numpy()
+
+        bundle.cm = calibrate_coach(run, cm, verbose=False)
+        log(f"coach calibration {bundle.cm.meta['calib']}")
+    return bundle
+
+
+def _sim_minutes(bundle, cm, spec, sims):
+    inp = pregame_inputs(bundle, spec)
+    box, _ = simulate_game(bundle, inp, n_sims=sims, cm=cm, seed=1)
+    m = box.groupby("player_id")["min"].agg(["mean", "std"]).loc[inp["ids"]]
+    return pd.DataFrame({"actual": spec["target_min"], "exp_min": inp["exp_min"],
+                         "sim_mean": m["mean"].to_numpy(), "sim_sd": m["std"].to_numpy()})
+
+
+# ----------------------------------------------------------------------------- prediction
+def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None = None,
+                   out: list[int] | None = None) -> dict:
+    """Everything the simulator needs, from pre-game knowledge.
+
+    spec: home/away teams, rosters (players available), starters (local indices).
+    exp_overrides: {player_id: minutes} to override expected minutes.
+    out: player ids ruled out (removed from the roster; the coach redistributes minutes).
+    """
+    out = set(out or [])
+    home_ids = [p for p in spec["home_ids"] if p not in out]
+    away_ids = [p for p in spec["away_ids"] if p not in out]
+    ids = home_ids + away_ids
+    ex = bundle.exp
+    if "game_id" in spec and spec["game_id"] in set(ex.game_id):
+        e = ex[ex.game_id == spec["game_id"]].set_index("player_id")
+    else:  # future game: latest known expectation per player
+        e = ex.sort_values("date").groupby("player_id").tail(1).set_index("player_id")
+    exp_min = np.array([float(e.exp_min.get(p, 10.0)) for p in ids])
+    starter_rate = np.array([float(e.starter_rate.get(p, 0.0)) for p in ids])
+    for p, m in (exp_overrides or {}).items():
+        if p in ids:
+            exp_min[ids.index(p)] = m
+    # Starters: given by the spec if still available, else highest expected minutes.
+    starters = []
+    for team, roster in ((0, home_ids), (1, away_ids)):
+        offset = 0 if team == 0 else len(home_ids)
+        given = [spec["home_ids" if team == 0 else "away_ids"][i - (0 if team == 0 else len(spec["home_ids"]))]
+                 for i in spec.get("starters", [[], []])[team]]
+        chosen = [p for p in given if p in roster]
+        for p in sorted(roster, key=lambda q: -exp_min[ids.index(q)]):
+            if len(chosen) >= 5:
+                break
+            if p not in chosen:
+                chosen.append(p)
+        starters.append(np.array([offset + roster.index(p) for p in chosen[:5]]))
+    return dict(home=spec["home"], away=spec["away"], home_ids=home_ids, away_ids=away_ids, ids=ids,
+                exp_min=exp_min, starter_rate=starter_rate, starters=starters,
+                size=np.array([bundle.size.get(p, 0.0) for p in ids]))
+
+
+def simulate_game(bundle: ModelBundle, inp: dict, n_sims: int = 2000, seed: int = 0, cm=None,
+                  param_uncertainty: bool = True):
+    cm = cm or bundle.cm
+    gp = GameParams.build(bundle.pm, bundle.tm, inp["home_ids"], inp["away_ids"], inp["home"], inp["away"])
+    factory = lambda g, rng: LearnedCoach(g, cm, inp["starters"], inp["exp_min"], inp["starter_rate"],
+                                          inp["size"], rng)
+    return simulate(gp, n_sims=n_sims, seed=seed, coach_factory=factory, endgame=bundle.em,
+                    param_uncertainty=param_uncertainty)
+
+
+def pregame_spec(season: str, game_id: str) -> dict:
+    """Spec for a historical game: who was available and who started (known at tip-off)."""
+    g = game_spec(season, game_id)
+    g.pop("target_min")
+    g.pop("box")  # the actual result; never visible to the simulator
+    return g

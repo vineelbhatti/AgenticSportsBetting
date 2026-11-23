@@ -33,6 +33,7 @@ def simulate(gp: GameParams, starters=None, target_min=None, n_sims: int = 1000,
         teams.append(dict(sim=sim, home=int(st.score[0]), away=int(st.score[1]), periods=st.period))
     box = pd.concat(boxes, ignore_index=True)
     box["min"] = box.pop("sec") / 60
+    box["reb"] = box.oreb + box.dreb
     return box, pd.DataFrame(teams)
 
 

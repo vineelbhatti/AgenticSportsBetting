@@ -120,6 +120,8 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     a = a[~((a.kind == "fga") & (a.dist >= HEAVE_DIST))]  # heaves handled elsewhere
     off = _lineups(a.off_on, lookup)
     dfn = _lineups(a.def_on, lookup)
+    # Optional recency weights (column "w"); 1 = full weight.
+    aw = a["w"].to_numpy(float) if "w" in a else np.ones(len(a))
 
     # ----- usage: who ends the try (actions with a credited player only)
     credited = a.actor.notna().to_numpy()
@@ -129,13 +131,13 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     # so they don't count as a player "decision" here.
     bonus_trip = ((a.kind == "ft_trip") & ~a.get("shooting", pd.Series(True, index=a.index)).fillna(True).astype(bool)).to_numpy()
     dec = ok & ~bonus_trip
-    usage, u_shape, u_rate = mm_choice_weights(actor[dec], off[dec], P, cfg["usage_prior"])
+    usage, u_shape, u_rate = mm_choice_weights(actor[dec], off[dec], P, cfg["usage_prior"], weights=aw[dec])
     team_tov_rate = float((~credited).mean())
 
     # ----- mix: what they do when they act
     kind_idx = a.kind_name.map({k: i for i, k in enumerate(KINDS)}).to_numpy()
     counts = np.zeros((P, K))
-    np.add.at(counts, (actor[dec], kind_idx[dec]), 1)
+    np.add.at(counts, (actor[dec], kind_idx[dec]), aw[dec])
     league_mix = counts.sum(0) / counts.sum()
     mix_post = counts + cfg["mix_strength"] * league_mix
     mix = mix_post / mix_post.sum(1, keepdims=True)
@@ -146,6 +148,7 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     s = a[(a.kind == "fga") & ok].copy()
     s["made"] = s.made.astype(bool)
     s_off_idx = actor[(a.kind == "fga").to_numpy() & ok]
+    sw = aw[(a.kind == "fga").to_numpy() & ok]
     s_def = dfn[(a.kind == "fga").to_numpy() & ok]
     z = s.zone.map({k: i for i, k in enumerate(ZONES)}).to_numpy()
     zg = np.array([ZONE_GROUP[x] for x in s.zone])
@@ -161,7 +164,7 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
         shape=(n, n_feat),
     )
     pen = np.concatenate([np.zeros(Z), np.full(P * Z, cfg["shoot_ridge"]), np.full(P * 3, cfg["def_ridge"]), [0.0]])
-    beta, sd = ridge_logistic(X, s.made.astype(float).to_numpy(), pen)
+    beta, sd = ridge_logistic(X, s.made.astype(float).to_numpy(), pen, weights=sw)
     home_adv = float(beta[-1])
     beta, sd = beta[:-1], sd[:-1]
     zone_base = beta[:Z]
@@ -178,11 +181,11 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     ft_att = np.zeros(P)
     ft_made = np.zeros(P)
     trip_mask = (a.kind == "ft_trip").to_numpy() & ok
-    np.add.at(ft_att, actor[trip_mask], a.ft_of.to_numpy()[trip_mask])
-    np.add.at(ft_made, actor[trip_mask], a.ft_made.to_numpy()[trip_mask])
+    np.add.at(ft_att, actor[trip_mask], a.ft_of.to_numpy(float)[trip_mask] * aw[trip_mask])
+    np.add.at(ft_made, actor[trip_mask], a.ft_made.to_numpy(float)[trip_mask] * aw[trip_mask])
     a1_mask = s.and1.notna().to_numpy()
-    np.add.at(ft_att, s_off_idx[a1_mask], 1)
-    np.add.at(ft_made, s_off_idx[a1_mask], s.and1_made[a1_mask].astype(float).to_numpy())
+    np.add.at(ft_att, s_off_idx[a1_mask], sw[a1_mask])
+    np.add.at(ft_made, s_off_idx[a1_mask], s.and1_made[a1_mask].astype(float).to_numpy() * sw[a1_mask])
     league_ft = ft_made.sum() / max(ft_att.sum(), 1)
     ft, ft_a, ft_b = shrunk_rates(ft_made, ft_att, league_ft, cfg["ft_strength"])
 
@@ -193,25 +196,27 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     assisted = s.assist_id.notna().to_numpy()[m_mask]
     made_cnt = np.zeros((P, Z))
     ast_cnt = np.zeros((P, Z))
-    np.add.at(made_cnt, (m_shooter, m_zone), 1)
-    np.add.at(ast_cnt, (m_shooter, m_zone), assisted.astype(float))
+    mw = sw[m_mask]
+    np.add.at(made_cnt, (m_shooter, m_zone), mw)
+    np.add.at(ast_cnt, (m_shooter, m_zone), assisted.astype(float) * mw)
     league_ast = ast_cnt.sum(0) / np.maximum(made_cnt.sum(0), 1)
     ast_rate, _, _ = shrunk_rates(ast_cnt, made_cnt, league_ast[None, :], cfg["ast_strength"])
     s_off_lineups = off[(a.kind == "fga").to_numpy() & ok][m_mask]
     ast_ids = np.array([lookup.get(int(x), -1) if pd.notna(x) else -1 for x in s.assist_id[m_mask]])
     has = (ast_ids >= 0) & (ast_ids[:, None] == s_off_lineups).any(axis=1)
     mates = np.array([[p for p in lu if p != sh] for lu, sh in zip(s_off_lineups[has], m_shooter[has])])
-    passer, pa_shape, pa_rate = mm_choice_weights(ast_ids[has], mates, P, cfg["passer_prior"])
+    passer, pa_shape, pa_rate = mm_choice_weights(ast_ids[has], mates, P, cfg["passer_prior"], weights=mw[has])
 
     # ----- blocks (on misses, by zone)
     miss = ~s.made.to_numpy()
     blocked = s.block_id.notna().to_numpy()[miss]
     block_base = np.array([blocked[z[miss] == k].mean() if (z[miss] == k).any() else 0 for k in range(Z)])
     exp_blk = np.zeros(P)
-    np.add.at(exp_blk, s_def[miss].ravel(), np.repeat(block_base[z[miss]] / 5, 5))
+    np.add.at(exp_blk, s_def[miss].ravel(), np.repeat(block_base[z[miss]] / 5 * sw[miss], 5))
     blk_cnt = np.zeros(P)
-    b_ids = np.array([lookup.get(int(x), -1) for x in s.block_id[miss][blocked]])
-    np.add.at(blk_cnt, b_ids[b_ids >= 0], 1)
+    b_ids = np.array([lookup.get(int(x), -1) for x in s.block_id[miss][blocked]], dtype=int)
+    bw = sw[miss][blocked]
+    np.add.at(blk_cnt, b_ids[b_ids >= 0], bw[b_ids >= 0])
     blocker, bl_shape, bl_rate = rate_ratio(blk_cnt, exp_blk, cfg["blk_strength"])
 
     # ----- steals (on turnovers)
@@ -220,10 +225,12 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     stolen = tv.steal_id.notna().to_numpy()
     steal_base = float(stolen.mean()) if len(tv) else 0.5
     exp_stl = np.zeros(P)
-    np.add.at(exp_stl, dfn[tmask].ravel(), steal_base / 5)
+    tw = aw[tmask]
+    np.add.at(exp_stl, dfn[tmask].ravel(), np.repeat(steal_base / 5 * tw, 5))
     stl_cnt = np.zeros(P)
-    st_ids = np.array([lookup.get(int(x), -1) for x in tv.steal_id[stolen]])
-    np.add.at(stl_cnt, st_ids[st_ids >= 0], 1)
+    st_ids = np.array([lookup.get(int(x), -1) for x in tv.steal_id[stolen]], dtype=int)
+    stw = tw[stolen]
+    np.add.at(stl_cnt, st_ids[st_ids >= 0], stw[st_ids >= 0])
     stealer, st_shape, st_rate = rate_ratio(stl_cnt, exp_stl, cfg["stl_strength"])
 
     # ----- rebounds: P(offensive) from both lineups, then who gets it
@@ -241,7 +248,8 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
         shape=(nr, Z + 1 + 2 * P),
     )
     penr = np.concatenate([np.zeros(Z + 1), np.full(2 * P, cfg["reb_ridge"])])
-    br, sdr = ridge_logistic(Xr, r.oreb.astype(float).to_numpy(), penr)
+    rw = r["w"].to_numpy(float) if "w" in r else np.ones(nr)
+    br, sdr = ridge_logistic(Xr, r.oreb.astype(float).to_numpy(), penr, weights=rw)
     oreb_base, oreb_off, oreb_def = br[:Z + 1], br[Z + 1:Z + 1 + P], br[Z + 1 + P:]
     oreb_sd = (sdr[Z + 1:Z + 1 + P], sdr[Z + 1 + P:])
 
@@ -249,8 +257,8 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     is_o = r.oreb.to_numpy()
     o_ok = is_o & (reb_ids[:, None] == r_off).any(axis=1)
     d_ok = ~is_o & (reb_ids[:, None] == r_def).any(axis=1)
-    reb_off_w, ro_s, ro_r = mm_choice_weights(reb_ids[o_ok], r_off[o_ok], P, cfg["reb_prior"])
-    reb_def_w, rd_s, rd_r = mm_choice_weights(reb_ids[d_ok], r_def[d_ok], P, cfg["reb_prior"])
+    reb_off_w, ro_s, ro_r = mm_choice_weights(reb_ids[o_ok], r_off[o_ok], P, cfg["reb_prior"], weights=rw[o_ok])
+    reb_def_w, rd_s, rd_r = mm_choice_weights(reb_ids[d_ok], r_def[d_ok], P, cfg["reb_prior"], weights=rw[d_ok])
     team_reb_share = (float((reb_ids[is_o] < 0).mean()), float((reb_ids[~is_o] < 0).mean()))
 
     return PlayerModel(
