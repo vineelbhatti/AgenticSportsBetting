@@ -74,6 +74,8 @@ class PlayerModel:
     home_adv: float = 0.0               # log-odds bump on home team shots
     ctx_coef: dict = field(default_factory=dict)  # all context effects (CONTEXT)
     pair_ast: dict = field(default_factory=dict)  # (passer id, shooter id) -> multiplier
+    team_def: dict = field(default_factory=dict)  # team id -> (3,) log-odds on shots allowed by zone group
+    team_mix_def: dict = field(default_factory=dict)  # team id -> (K,) multiplier on opponents' mix
     meta: dict = field(default_factory=dict)
 
     def idx(self, player_ids) -> np.ndarray:
@@ -99,7 +101,10 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     cfg = {
         "usage_prior": 2.0,      # Gamma shape; higher = more shrinkage
         "mix_strength": 20.0,    # pseudo-actions toward league mix
-        "shoot_ridge": 40.0,     # ridge on shooter zone effects
+        "shoot_ridge": 40.0,     # zone-specific deviations from a shooter's overall skill
+        "shoot_overall_ridge": 15.0,
+        "team_def_ridge": 10.0,
+        "team_mix_strength": 400.0,  # pseudo-tries toward "average defense" for team mix effects     # ridge on shooter zone effects
         "def_ridge": 400.0,      # ridge on defender effects (noisy; shrink hard)
         "ft_strength": 30.0,
         "ast_strength": 15.0,
@@ -150,6 +155,19 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     trips = a[a.kind == "ft_trip"]
     p_three_ft = float((trips.ft_of == 3).mean()) if len(trips) else 0.02
 
+    # ----- team defense on decisions: turnovers forced, fouls given, 3s / rim shots allowed.
+    # observed / expected (expected = each actor's own mix), shrunk toward 1.
+    exp_k = mix[actor[dec]] * aw[dec][:, None]
+    obs_k = np.zeros_like(exp_k)
+    obs_k[np.arange(dec.sum()), kind_idx[dec]] = aw[dec]
+    dteam = a.def_team.astype(int).to_numpy()[dec]
+    team_mix_def = {}
+    km = cfg["team_mix_strength"]
+    for t in np.unique(dteam):
+        m = dteam == t
+        e, o = exp_k[m].sum(0), obs_k[m].sum(0)
+        team_mix_def[int(t)] = (o + km * e / e.sum()) / (e + km * e / e.sum())
+
     # ----- shot making: zone baseline + shooter x zone + 5 defenders x zone group
     s = a[(a.kind == "fga") & ok].copy()
     s["made"] = s.made.astype(bool)
@@ -160,28 +178,39 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     zg = np.array([ZONE_GROUP[x] for x in s.zone])
     n = len(s)
     rows = np.arange(n)
-    # Game-context features (unpenalized): home court, back-to-backs.
+    # Design (blocks of columns):
+    #   zone intercepts | shooter overall skill | shooter x zone | defender x zone group |
+    #   defending TEAM x zone group | game context (home, back-to-backs)
+    # Team defense needs far less shrinkage than individual defenders (much more data),
+    # which keeps real team-strength differences from being washed out.
+    teams = np.array(sorted(s.def_team.astype(int).unique()))
+    tlk = {t: i for i, t in enumerate(teams)}
+    T = len(teams)
+    s_team = s.def_team.astype(int).map(tlk).to_numpy()
     ctx = {c: (s[c].astype(float).to_numpy() if c in s else np.zeros(n)) for c in CONTEXT}
     C = len(CONTEXT)
-    n_feat = Z + P * Z + P * 3 + C
+    o_all, o_zone, o_def = Z, Z + P, Z + P + P * Z
+    o_team, o_ctx = o_def + P * 3, o_def + P * 3 + T * 3
+    n_feat = o_ctx + C
     X = sparse.csr_matrix(
-        (np.concatenate([np.ones(n * 7), *ctx.values()]),
-         (np.concatenate([rows, rows, np.repeat(rows, 5), *[rows] * C]),
-          np.concatenate([z, Z + s_off_idx * Z + z, (Z + P * Z + s_def * 3 + zg[:, None]).ravel(),
-                          *[np.full(n, Z + P * Z + P * 3 + k) for k in range(C)]]))),
+        (np.concatenate([np.ones(n * 9), *ctx.values()]),
+         (np.concatenate([rows, rows, rows, np.repeat(rows, 5), rows, *[rows] * C]),
+          np.concatenate([z, o_all + s_off_idx, o_zone + s_off_idx * Z + z,
+                          (o_def + s_def * 3 + zg[:, None]).ravel(), o_team + s_team * 3 + zg,
+                          *[np.full(n, o_ctx + k) for k in range(C)]]))),
         shape=(n, n_feat),
     )
-    pen = np.concatenate([np.zeros(Z), np.full(P * Z, cfg["shoot_ridge"]), np.full(P * 3, cfg["def_ridge"]),
-                          np.zeros(C)])
+    pen = np.concatenate([np.zeros(Z), np.full(P, cfg["shoot_overall_ridge"]), np.full(P * Z, cfg["shoot_ridge"]),
+                          np.full(P * 3, cfg["def_ridge"]), np.full(T * 3, cfg["team_def_ridge"]), np.zeros(C)])
     beta, sd = ridge_logistic(X, s.made.astype(float).to_numpy(), pen, weights=sw)
-    ctx_coef = {c: float(b) for c, b in zip(CONTEXT, beta[-C:])}
+    ctx_coef = {c: float(b) for c, b in zip(CONTEXT, beta[o_ctx:])}
     home_adv = ctx_coef["off_home"]
-    beta, sd = beta[:-C], sd[:-C]
     zone_base = beta[:Z]
-    shoot = beta[Z:Z + P * Z].reshape(P, Z)
-    shoot_sd = sd[Z:Z + P * Z].reshape(P, Z)
-    rim_def = beta[Z + P * Z:].reshape(P, 3)
-    rim_def_sd = sd[Z + P * Z:].reshape(P, 3)
+    shoot = beta[o_all:o_zone][:, None] + beta[o_zone:o_def].reshape(P, Z)
+    shoot_sd = np.sqrt(sd[o_all:o_zone][:, None] ** 2 + sd[o_zone:o_def].reshape(P, Z) ** 2)
+    rim_def = beta[o_def:o_team].reshape(P, 3)
+    rim_def_sd = sd[o_def:o_team].reshape(P, 3)
+    team_def = {int(t): beta[o_team + 3 * i:o_team + 3 * i + 3].copy() for i, t in enumerate(teams)}
 
     # ----- and-ones (league rate by zone; small and noisy per player)
     made = s[s.made]
@@ -296,5 +325,6 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
         oreb_base=oreb_base, oreb_off=oreb_off, oreb_def=oreb_def, oreb_sd=oreb_sd,
         reb_off_w=reb_off_w, reb_def_w=reb_def_w, reb_off_post=(ro_s, ro_r), reb_def_post=(rd_s, rd_r),
         team_reb_share=team_reb_share, home_adv=home_adv, ctx_coef=ctx_coef,
+        team_def=team_def, team_mix_def=team_mix_def,
         meta={"_lookup": lookup, "cfg": cfg, "n_actions": len(a), "n_rebounds": nr},
     )

@@ -49,6 +49,8 @@ class GameParams:
     home_adv: float            # log-odds bump on home shots
     shot_ctx: np.ndarray       # (2,) extra log-odds on each team's shots (rest / back-to-backs)
     lead_coef: float           # log-odds per 10 points of offense lead (score effects)
+    team_def: np.ndarray       # (2, 3) log-odds on shots allowed by each team's defense, by zone group
+    team_mix_def: np.ndarray   # (2, K) multiplier on the opponent's decision mix
     known: np.ndarray          # whether each player had data
     # posteriors for drawing
     _post: dict
@@ -106,6 +108,9 @@ class GameParams:
                            tm.pace_off.get(away_team, 1.0) * tm.pace_def.get(home_team, 1.0)]),
             home_adv=0.0 if neutral else (pm.home_adv if home_adv is None else home_adv),
             lead_coef=getattr(pm, "ctx_coef", {}).get("lead", 0.0),
+            team_def=np.array([getattr(pm, "team_def", {}).get(t, np.zeros(3)) for t in (home_team, away_team)]),
+            team_mix_def=np.array([getattr(pm, "team_mix_def", {}).get(t, np.ones(pm.mix.shape[1]))
+                                   for t in (home_team, away_team)]),
             shot_ctx=np.array([  # log-odds shift on shots by team 0 (home) / 1 (away) from rest
                 getattr(pm, "ctx_coef", {}).get("off_b2b", 0) * b2b[0] + getattr(pm, "ctx_coef", {}).get("def_b2b", 0) * b2b[1],
                 getattr(pm, "ctx_coef", {}).get("off_b2b", 0) * b2b[1] + getattr(pm, "ctx_coef", {}).get("def_b2b", 0) * b2b[0]]),

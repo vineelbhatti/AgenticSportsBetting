@@ -295,3 +295,25 @@ def pregame_spec(season: str, game_id: str) -> dict:
     g.pop("target_min")
     g.pop("box")  # the actual result; never visible to the simulator
     return g
+
+
+def recent_roster(bundle: ModelBundle, team_id: int, before: str | None = None, n_games: int = 5):
+    """Players likely available for a team: appeared in its last n games, and that team is
+    the latest team they played for (handles trades). Starters = 5 most frequent recent starters."""
+    before = before or bundle.as_of
+    ex = bundle.exp[(bundle.exp.date < before) & (bundle.exp["min"] > 0)]
+    latest_team = ex.sort_values("date").groupby("player_id").team_id.last()
+    t = ex[ex.team_id == team_id]
+    last = t.drop_duplicates("game_id").sort_values("date").game_id.tail(n_games)
+    t = t[t.game_id.isin(last)]
+    ids = [p for p in t.player_id.unique().tolist() if latest_team.get(p) == team_id]
+    starts = t[t.player_id.isin(ids)].groupby("player_id").started.mean().sort_values(ascending=False)
+    return ids, starts.index[:5].tolist()
+
+
+def spec_for_matchup(bundle: ModelBundle, home: int, away: int, before: str | None = None,
+                     b2b=(False, False)) -> dict:
+    h_ids, h_st = recent_roster(bundle, home, before)
+    a_ids, a_st = recent_roster(bundle, away, before)
+    return dict(home=home, away=away, home_ids=h_ids, away_ids=a_ids, b2b=b2b,
+                starters=[[h_ids.index(p) for p in h_st], [len(h_ids) + a_ids.index(p) for p in a_st]])

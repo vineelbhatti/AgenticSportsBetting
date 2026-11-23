@@ -196,7 +196,7 @@ class Engine:
             if self.endgame is not None and self.endgame.is_clutch(st.period, st.clock if st.period >= 4 else 999,
                                                                   st.margin(off)):
                 u = u ** self.endgame.clutch_gamma
-            w = u[:, None] * gp.mix[o]
+            w = u[:, None] * gp.mix[o] * gp.team_mix_def[1 - off]
             if cell is not None:
                 w = w.copy()
                 w[:, 3:5] *= self.endgame.three_mult[cell]
@@ -229,6 +229,7 @@ class Engine:
             # Field goal attempt.
             z = kind
             logit = (gp.zone_base[z] + gp.shoot[actor, z] + gp.rim_def[d, ZONE_GROUP[z]].sum()
+                     + gp.team_def[dfn, ZONE_GROUP[z]]
                      + (gp.home_adv if off == 0 else 0.0) + gp.shot_ctx[off]
                      + gp.lead_coef * min(max(st.margin(off), -25), 25) / 10)
             made = rng.random() < _sig(logit)
