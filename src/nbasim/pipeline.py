@@ -214,7 +214,14 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
     """
     out = set(out or [])
     ex = bundle.exp
-    if "game_id" in spec and spec["game_id"] in set(ex.game_id):
+    if "date" in spec:
+        # Only information from before the game: each player's latest expectation from an
+        # earlier game, replaced by this game's own pre-game row when one exists (those rows
+        # are computed from prior games only).
+        prior = ex[ex.date < spec["date"]].sort_values("date").groupby("player_id").tail(1)
+        own = ex[ex.game_id == spec.get("game_id")]
+        e = pd.concat([prior[~prior.player_id.isin(own.player_id)], own]).set_index("player_id")
+    elif "game_id" in spec and spec["game_id"] in set(ex.game_id):
         e = ex[ex.game_id == spec["game_id"]].set_index("player_id")
     else:  # future game: latest known expectation per player
         e = ex.sort_values("date").groupby("player_id").tail(1).set_index("player_id")

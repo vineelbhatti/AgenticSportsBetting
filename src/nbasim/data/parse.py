@@ -59,9 +59,14 @@ def shot_zone(x: float, y: float, dist: float, shot_value: int) -> str:
 _SUFFIX = re.compile(r"\s+(jr\.?|sr\.?|ii|iii|iv|v)$")
 
 
+def _strip_accents(s: str) -> str:
+    import unicodedata
+    return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+
+
 def _norm(name) -> str:
-    """Lowercase, strip suffixes like Jr./III so 'Butler III' == 'Butler'."""
-    s = str(name or "").strip().lower()
+    """Lowercase, no accents, strip suffixes like Jr./III so 'Butler III' == 'Butler'."""
+    s = _strip_accents(str(name or "")).strip().lower()
     return _SUFFIX.sub("", s).strip()
 
 
@@ -100,10 +105,10 @@ def parse_game(pbp: pd.DataFrame, rot: pd.DataFrame, box: pd.DataFrame) -> GameD
     raw_last: dict[int, str] = {}  # pid -> last name exactly as written ('Williams III')
     for r in rot.itertuples():
         names[int(r.PERSON_ID)] = (_norm(r.PLAYER_FIRST), _norm(r.PLAYER_LAST))
-        raw_last[int(r.PERSON_ID)] = str(r.PLAYER_LAST).strip().lower()
+        raw_last[int(r.PERSON_ID)] = _strip_accents(str(r.PLAYER_LAST)).strip().lower()
     for r in box.itertuples():
         names.setdefault(int(r.personId), (_norm(r.firstName), _norm(r.familyName)))
-        raw_last.setdefault(int(r.personId), str(r.familyName).strip().lower())
+        raw_last.setdefault(int(r.personId), _strip_accents(str(r.familyName)).strip().lower())
 
     stints = rot.assign(
         pid=rot["PERSON_ID"].astype(int),
@@ -151,6 +156,7 @@ def parse_game(pbp: pd.DataFrame, rot: pd.DataFrame, box: pd.DataFrame) -> GameD
         if m:
             prefix, name = m.group(1).lower(), m.group(2)
         # Exact spelling first ('Williams III' vs 'Williams'), then suffix-insensitive.
+        name = _strip_accents(name)
         hits = [p for p in candidates if raw_last.get(p) == name.lower()]
         if prefix:
             hits = [p for p in hits if names[p][0].startswith(prefix)]
@@ -315,6 +321,9 @@ def parse_game(pbp: pd.DataFrame, rot: pd.DataFrame, box: pd.DataFrame) -> GameD
         rows.append(row)
 
     ev = pd.DataFrame(rows)
+    for col in ("assist_id", "shot_value", "x", "y", "dist", "zone", "ft_num", "ft_of", "technical"):
+        if col not in ev:
+            ev[col] = pd.NA  # e.g. a game with no assisted baskets
     ev = _attach_steals_blocks(ev)
     ev = _assign_rebound_type(ev)
     ev = _assign_possessions(ev, home_id, away_id)
