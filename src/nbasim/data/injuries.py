@@ -21,9 +21,17 @@ BASE = "https://ak-static.cms.nba.com/referee/injury/"
 ET = ZoneInfo("America/New_York")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
-# Probability a player with this status plays. Rough priors; replace with rates
-# learned from matching past reports to box scores once enough reports are archived.
+# Probability a player with this status plays. Rough priors, replaced by rates learned from
+# past reports vs. box scores (scripts/learn_injury_probs.py) when that file exists.
 PLAY_PROB = {"Available": 1.0, "Probable": 0.93, "Questionable": 0.55, "Doubtful": 0.07, "Out": 0.0}
+
+
+def play_probs() -> dict:
+    import json
+    path = config.DATA_DIR / "models" / "injury_play_probs.json"
+    if path.exists():
+        return {**PLAY_PROB, **json.loads(path.read_text())["play_prob"]}
+    return PLAY_PROB
 
 COL_ORDER = ["date", "time", "matchup", "team", "player", "status", "reason"]
 
@@ -117,7 +125,7 @@ def parse(path: Path) -> pd.DataFrame:
     if df.empty:
         return df
     df = df[df.status.isin(PLAY_PROB)]
-    df["play_prob"] = df.status.map(PLAY_PROB)
+    df["play_prob"] = df.status.map(play_probs())
     df["key"] = df.player.map(_key_from_report)
     return df.reset_index(drop=True)
 
