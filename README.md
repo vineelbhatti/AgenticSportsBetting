@@ -31,6 +31,24 @@ prob(box, (1628369, "pts", ">", 26.5))                                  # Tatum 
 prob(box, (1628369, "pts", ">", 26.5), (1627759, "reb", ">", 5.5))      # 2-leg SGP
 ```
 
+## Court viewer
+
+Replays simulated games on a half court (players as dots, real shot locations, live box
+score, decision probabilities on hover), and runs Monte Carlo batches whose games can each
+be opened as a replay.
+
+```bash
+cd viewer && npm install && npm run build && cd ..
+python scripts/serve_viewer.py --bundle data/models/<bundle>.pkl     # http://localhost:8000
+```
+
+- Engine and viewer are separate: the engine writes versioned JSON event logs
+  ([format](docs/event_log.md), [sample](docs/sample_log.json)); the viewer only replays them.
+- Same seed -> identical log; recording never changes results; Monte Carlo runs never import
+  viewer code (`tests/test_replay.py`).
+- Keys: space play/pause, arrows step, shift+arrows jump possessions.
+- Frontend dev mode: `cd viewer && npm run dev` (proxies `/api` to port 8000).
+
 ## How it works
 
 | Layer | File | What it learns / does |
