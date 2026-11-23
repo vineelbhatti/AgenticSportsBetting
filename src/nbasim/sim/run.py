@@ -10,7 +10,8 @@ from nbasim.sim.params import GameParams
 
 
 def simulate(gp: GameParams, starters=None, target_min=None, n_sims: int = 1000, seed: int = 0,
-             param_uncertainty: bool = True, coach_factory=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+             param_uncertainty: bool = True, coach_factory=None,
+             endgame=None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Returns (player box scores, team scores), one row per sim per player / per sim.
 
     coach_factory(game_params, rng) -> coach. If omitted, a RuleCoach is built from
@@ -23,7 +24,7 @@ def simulate(gp: GameParams, starters=None, target_min=None, n_sims: int = 1000,
     for sim in range(n_sims):
         g = gp.draw(rng) if param_uncertainty else gp
         coach = coach_factory(g, rng)
-        st = Engine(g, coach, rng).play()
+        st = Engine(g, coach, rng, endgame=endgame).play()
         b = pd.DataFrame(st.box, columns=STATS)
         b["sim"] = sim
         b["player_id"] = gp.ids

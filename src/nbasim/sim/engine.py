@@ -47,8 +47,8 @@ class GameState:
 
 
 class Engine:
-    def __init__(self, gp: GameParams, coach, rng: np.random.Generator):
-        self.gp, self.coach, self.rng = gp, coach, rng
+    def __init__(self, gp: GameParams, coach, rng: np.random.Generator, endgame=None):
+        self.gp, self.coach, self.rng, self.endgame = gp, coach, rng, endgame
         self.st = GameState(gp)
 
     # ------------------------------------------------------------------ helpers
@@ -104,6 +104,25 @@ class Engine:
             st.box[self._pick(d, gp.reb_def_w[d]), S["dreb"]] += 1
         return False
 
+    # ------------------------------------------------------------------ late game
+    def _hack_foul(self, off, o, d):
+        """Trailing defense fouls on purpose right away. Returns True if the offense
+        keeps the ball (offensive rebound off a missed last FT, or a non-bonus foul)."""
+        gp, st, rng = self.gp, self.st, self.rng
+        self._run_clock(min(st.clock, rng.uniform(1.0, 4.0)))
+        dfn = 1 - off
+        bonus = self._in_bonus(dfn)
+        self._personal_foul(self._pick(d, gp.fouler[d]), dfn)
+        self._stoppage("foul")
+        if not bonus:
+            return True  # side out; they'll foul again
+        o = st.on[off]
+        # Data: leading teams get the ball to good FT shooters before the foul.
+        fouled = self._pick(o, np.exp(self.endgame.ft_beta * (gp.ft[o] - gp.ft[o].mean())))
+        if self._free_throws(fouled, 2, off):
+            return self._rebound(off, FT_ZONE)
+        return False
+
     # ------------------------------------------------------------------ possession
     def _stoppage(self, kind):
         if self.st.clock > 0:
@@ -121,11 +140,23 @@ class Engine:
         while True:
             if st.clock <= 0:
                 return None
+            o, d = st.on[off], st.on[1 - off]
+            # Late-game strategy (last 3 minutes of the 4th / overtime).
+            cell = None
+            if self.endgame is not None and st.period >= 4 and st.clock <= 180:
+                cell = self.endgame.cell(st.margin(off), st.clock)
+                if carry is None and not second and rng.random() < self.endgame.hack[cell]:
+                    if self._hack_foul(off, o, d):
+                        second = True
+                        continue
+                    return None
             if carry is not None:
                 dt, carry = carry, None
             else:
                 pool = gp.dur_second if second else gp.dur_new
                 dt = pool[rng.integers(len(pool))] * gp.pace[off]
+                if cell is not None:
+                    dt *= self.endgame.dur_mult[cell]
             if dt >= st.clock:
                 if st.clock < 1.0:  # no time for a real shot
                     self._run_clock(st.clock)
@@ -162,6 +193,9 @@ class Engine:
             if rng.random() < gp.team_tov_rate:
                 return "tov"  # team turnover (shot clock, 8-second, etc.)
             w = gp.usage[o][:, None] * gp.mix[o]
+            if cell is not None:
+                w = w.copy()
+                w[:, 3:5] *= self.endgame.three_mult[cell]
             flat = rng.choice(w.size, p=(w / w.sum()).ravel())
             actor, kind = o[flat // w.shape[1]], flat % w.shape[1]
 
