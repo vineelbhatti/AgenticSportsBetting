@@ -105,14 +105,22 @@ class Engine:
         return False
 
     # ------------------------------------------------------------------ possession
+    def _stoppage(self, kind):
+        if self.st.clock > 0:
+            self.coach.dead_ball(self.st, self, kind)
+
     def _possession(self, off):
-        """Play one possession for team `off`. Returns (dead_ball_after)."""
+        """Play one possession for team `off`.
+
+        Returns the kind of stoppage it ended with ("tov", "other") or None if the ball
+        stayed live. Foul stoppages are handled inside (subs happen before the FTs).
+        """
         gp, st, rng = self.gp, self.st, self.rng
         second = False
         carry = None  # time left in a try that was interrupted by a non-shooting foul
         while True:
             if st.clock <= 0:
-                return True
+                return None
             if carry is not None:
                 dt, carry = carry, None
             else:
@@ -121,7 +129,7 @@ class Engine:
             if dt >= st.clock:
                 if st.clock < 1.0:  # no time for a real shot
                     self._run_clock(st.clock)
-                    return True
+                    return None
                 dt = st.clock - rng.uniform(0, min(st.clock, 2.0))  # last-shot possession
             o, d = st.on[off], st.on[1 - off]
             dfn = 1 - off
@@ -139,20 +147,20 @@ class Engine:
                     self._run_clock(carry)  # the FT trip counts as a full try in the data
                     carry = None
                     fouled = self._pick(o, gp.usage[o])
+                    self._stoppage("foul")
                     if self._free_throws(fouled, 2, off):
                         if self._rebound(off, FT_ZONE):
                             second = True
                             continue
-                        return False
-                    return True
-                self.coach.dead_ball(st, self)  # side out, chance to sub
+                    return None
+                self._stoppage("foul")  # side out, chance to sub
                 continue
 
             self._run_clock(dt)
 
             # Who acts and what they do.
             if rng.random() < gp.team_tov_rate:
-                return True  # team turnover (shot clock, 8-second, etc.)
+                return "tov"  # team turnover (shot clock, 8-second, etc.)
             w = gp.usage[o][:, None] * gp.mix[o]
             flat = rng.choice(w.size, p=(w / w.sum()).ravel())
             actor, kind = o[flat // w.shape[1]], flat % w.shape[1]
@@ -163,21 +171,22 @@ class Engine:
                 u = rng.random()
                 if u < p_steal:
                     st.box[self._pick(d, gp.stealer[d]), S["stl"]] += 1
-                    return False  # live ball
+                    return None  # live ball
                 if u < p_steal + gp.off_foul_share:
                     self._personal_foul(actor, off, counts_for_team=False)
-                return True
+                    return "foul"
+                return "tov"
 
             if kind == K_FT:  # shooting foul drawn
                 fouler = self._pick(d, gp.fouler[d])
                 self._personal_foul(fouler, dfn)
+                self._stoppage("foul")
                 n = 3 if rng.random() < gp.p_three_ft else 2
                 if self._free_throws(actor, n, off):
                     if self._rebound(off, FT_ZONE):
                         second = True
                         continue
-                    return False
-                return True
+                return None
 
             # Field goal attempt.
             z = kind
@@ -200,20 +209,20 @@ class Engine:
                 if rng.random() < gp.and1[z]:
                     fouler = self._pick(d, gp.fouler[d])
                     self._personal_foul(fouler, dfn)
+                    self._stoppage("foul")
                     if self._free_throws(actor, 1, off):
                         if self._rebound(off, FT_ZONE):
                             second = True
                             continue
-                        return False
-                    return True
-                return st.clock <= 120  # made FG is only a sub chance late in periods
+                    return None
+                return "other"  # made basket
             p_blk = min(0.9, gp.block_base[z] * gp.blocker[d].mean())
             if rng.random() < p_blk:
                 st.box[self._pick(d, gp.blocker[d]), S["blk"]] += 1
             if self._rebound(off, z):
                 second = True
                 continue
-            return False
+            return None
 
     # ------------------------------------------------------------------ game
     def play(self) -> GameState:
@@ -233,10 +242,10 @@ class Engine:
             else:  # overtime: new jump ball
                 off = int(rng.random() < 0.5)
             while st.clock > 0:
-                dead = self._possession(off)
+                kind = self._possession(off)
                 off = 1 - off
-                if dead and st.clock > 0:
-                    self.coach.dead_ball(st, self)
+                if kind:
+                    self._stoppage(kind)
             if period >= 4 and st.score[0] != st.score[1]:
                 break
             period += 1

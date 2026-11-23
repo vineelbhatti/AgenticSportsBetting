@@ -9,18 +9,20 @@ from nbasim.sim.engine import STATS, Engine
 from nbasim.sim.params import GameParams
 
 
-def simulate(gp: GameParams, starters, target_min, n_sims: int = 1000, seed: int = 0,
-             param_uncertainty: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
+def simulate(gp: GameParams, starters=None, target_min=None, n_sims: int = 1000, seed: int = 0,
+             param_uncertainty: bool = True, coach_factory=None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Returns (player box scores, team scores), one row per sim per player / per sim.
 
-    starters:   [home local idx array, away local idx array]
-    target_min: minutes target per local player index (pre-game expectation)
+    coach_factory(game_params, rng) -> coach. If omitted, a RuleCoach is built from
+    starters ([home local idx, away local idx]) and target_min (per local player).
     """
     rng = np.random.default_rng(seed)
+    if coach_factory is None:
+        coach_factory = lambda g, r: RuleCoach(g, starters, target_min)
     boxes, teams = [], []
     for sim in range(n_sims):
         g = gp.draw(rng) if param_uncertainty else gp
-        coach = RuleCoach(g, starters, target_min)
+        coach = coach_factory(g, rng)
         st = Engine(g, coach, rng).play()
         b = pd.DataFrame(st.box, columns=STATS)
         b["sim"] = sim

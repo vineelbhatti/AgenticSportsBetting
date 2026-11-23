@@ -54,3 +54,44 @@ def calibrate_pace(pm: PlayerModel, tm: TeamModel, games: list[dict], real_poss_
 
 def real_possessions_per_game(possessions: pd.DataFrame) -> float:
     return len(possessions) / possessions.game_id.nunique()
+
+
+# ----------------------------------------------------------------------------- coach
+def adjusted_coach(cm, role_shift: float, feedback: float):
+    """Copy of the coach model with two calibration knobs applied:
+    role_shift: bigger = high-minute players stay on / come back more
+    feedback:   bigger = stronger pull toward each player's expected minutes
+    """
+    from nbasim.model.coach import IN_NAMES, OUT_NAMES
+    out, inn = cm.out_coef.copy(), cm.in_coef.copy()
+    out[OUT_NAMES.index("role")] -= role_shift
+    out[OUT_NAMES.index("ahead")] += feedback
+    inn[IN_NAMES.index("role")] += role_shift
+    inn[IN_NAMES.index("behind")] += feedback
+    return replace(cm, out_coef=out, in_coef=inn,
+                   meta={**cm.meta, "calib": {"role_shift": role_shift, "feedback": feedback}})
+
+
+def coach_minutes_loss(sim_mean, sim_sd, actual, exp_min):
+    """Mean bias by role bucket + spread calibration (68% inside +/- 1 sd)."""
+    bins = np.digitize(exp_min, [10, 20, 28, 34])
+    bias = sum(((sim_mean[bins == b] - actual[bins == b]).mean()) ** 2 * (bins == b).mean()
+               for b in np.unique(bins))
+    coverage = (np.abs(actual - sim_mean) <= sim_sd).mean()
+    return bias + 30 * (coverage - 0.683) ** 2, coverage
+
+
+def calibrate_coach(run_games, cm, grid_role=(0.25, 0.5, 0.75), grid_fb=(0.0, 0.03, 0.06, 0.1),
+                    verbose=True):
+    """run_games(cm) -> (sim_mean, sim_sd, actual, exp_min) arrays over training games.
+    Grid search; returns the best adjusted coach model."""
+    best = None
+    for rs in grid_role:
+        for fb in grid_fb:
+            c = adjusted_coach(cm, rs, fb)
+            loss, cov = coach_minutes_loss(*run_games(c))
+            if verbose:
+                print(f"  role_shift={rs:.2f} feedback={fb:.2f} loss={loss:.3f} coverage={cov:.3f}")
+            if best is None or loss < best[0]:
+                best = (loss, c)
+    return best[1]

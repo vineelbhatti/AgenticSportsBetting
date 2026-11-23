@@ -56,7 +56,7 @@ class RuleCoach:
         st.on[team] = np.where(st.on[team] == p, q, st.on[team])
         st.stint_start[q] = st.elapsed
 
-    def dead_ball(self, st, eng):
+    def dead_ball(self, st, eng, kind=None):
         for team in (0, 1):
             self._adjust(st, team)
 
@@ -97,3 +97,113 @@ class RuleCoach:
             out, inn = on[i], bench[j]
             st.on[team] = np.where(on == out, inn, on)
             st.stint_start[inn] = st.elapsed
+
+
+class LearnedCoach:
+    """Coach agent driven by the CoachModel learned from real substitution data.
+
+    Pre-game inputs per player: expected minutes, starter rate, size proxy.
+    In-game it sees only the simulated state: stints, minutes, fouls, score, clock.
+    """
+
+    MAX_TIMEOUTS = 7
+
+    def __init__(self, gp, cm, starters, exp_min, starter_rate, size, rng):
+        from nbasim.model import coach as cmod
+        self.cmod = cmod
+        self.gp, self.cm, self.rng = gp, cm, rng
+        self.starters = [np.asarray(s) for s in starters]
+        self.exp_min = np.asarray(exp_min, dtype=float)
+        self.starter_rate = np.asarray(starter_rate, dtype=float)
+        self.size = np.asarray(size, dtype=float)
+        n = len(gp.ids)
+        self.last_out = np.full(n, np.nan)
+        self.timeouts = np.zeros(2, dtype=int)
+        self.hist = [(0.0, 0, 0)]
+
+    # -------------------------------------------------------------- engine hooks
+    def period_start(self, st, eng):
+        if st.period == 1:
+            for team in (0, 1):
+                st.on[team] = self.starters[team].copy()
+                st.stint_start[st.on[team]] = 0.0
+            return
+        for team in (0, 1):
+            self._decide(st, team, "period_start")
+
+    def forced_sub(self, st, team, p):
+        """Fouled-out (or injured) player must leave: pick a replacement now."""
+        bench = self._bench(st, team)
+        if len(bench) == 0:
+            return
+        q = self._choose_in(st, team, bench, [p], "foul")
+        self._swap(st, team, p, q)
+
+    def dead_ball(self, st, eng, kind=None):
+        kind = kind or "other"
+        self.hist.append((st.elapsed, int(st.score[0]), int(st.score[1])))
+        # Timeouts: each team may call one; a timeout becomes the stoppage type.
+        margin = abs(st.margin(0))
+        for team in (0, 1):
+            if self.timeouts[team] >= self.MAX_TIMEOUTS:
+                continue
+            opp_run, own_run = self._runs(st, team)
+            x = self.cmod.timeout_features(st.period, st.clock, margin, opp_run, own_run)
+            if self.rng.random() < self.cm.p_timeout(x):
+                self.timeouts[team] += 1
+                kind = "timeout"
+                break
+        for team in (0, 1):
+            self._decide(st, team, kind)
+
+    # -------------------------------------------------------------- internals
+    def _runs(self, st, team, window=150.0):
+        t = st.elapsed
+        first = next((h for h in reversed(self.hist) if t - h[0] > window), (0, 0, 0))
+        dh, da = int(st.score[0]) - first[1], int(st.score[1]) - first[2]
+        return (da, dh) if team == 0 else (dh, da)
+
+    def _bench(self, st, team):
+        idx = np.where(self.gp.team == team)[0]
+        return np.array([q for q in idx if not st.out[q] and q not in st.on[team]], dtype=int)
+
+    def _decide(self, st, team, kind):
+        on = st.on[team]
+        frac = min(st.elapsed / REG_SECS, 1.0)
+        margin_abs = abs(st.margin(team))
+        X = self.cmod.out_features(
+            kind,
+            stint_min=(st.elapsed - st.stint_start[on]) / 60,
+            ahead_min=st.box[on, -1] / 60 - self.exp_min[on] * frac,
+            exp_min=self.exp_min[on],
+            fouls=st.box[on, -2],
+            starter=self.starter_rate[on],
+            period=st.period, clock=st.clock, margin_abs=margin_abs)
+        outs = on[self.rng.random(len(on)) < self.cm.p_out(X)]
+        if len(outs) == 0:
+            return
+        bench = self._bench(st, team)
+        for p in outs:
+            if len(bench) == 0:
+                break
+            q = self._choose_in(st, team, bench, outs, kind)
+            self._swap(st, team, p, q)
+            bench = bench[bench != q]
+
+    def _choose_in(self, st, team, bench, outs, kind):
+        frac = min(st.elapsed / REG_SECS, 1.0)
+        never = np.isnan(self.last_out[bench]) & np.isnan(st.stint_start[bench])
+        rest = np.where(np.isnan(self.last_out[bench]), st.elapsed, st.elapsed - self.last_out[bench]) / 60
+        gap = np.min(np.abs(self.size[bench][:, None] - self.size[np.asarray(outs)][None, :]), axis=1)
+        X = self.cmod.in_features(
+            kind, exp_min=self.exp_min[bench],
+            behind_min=self.exp_min[bench] * frac - st.box[bench, -1] / 60,
+            rest_min=rest, never_played=never.astype(float), fouls=st.box[bench, -2],
+            starter=self.starter_rate[bench], size_gap=gap,
+            period=st.period, clock=st.clock, margin_abs=abs(st.margin(team)))
+        return bench[self.rng.choice(len(bench), p=self.cm.in_probs(X))]
+
+    def _swap(self, st, team, out, inn):
+        st.on[team] = np.where(st.on[team] == out, inn, st.on[team])
+        self.last_out[out] = st.elapsed
+        st.stint_start[inn] = st.elapsed
