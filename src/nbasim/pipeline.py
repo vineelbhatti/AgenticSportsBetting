@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from nbasim import config
+from nbasim.data.coaches import coach_map, head_coaches
 from nbasim.data.minutes import expected_minutes, load_box_minutes
 from nbasim.data.schedule import add_rest, rest_table
 from nbasim.model.coach import CoachModel, fit_coach_model
@@ -45,6 +46,8 @@ class ModelBundle:
     size: dict
     meta: dict = field(default_factory=dict)
     rest: pd.DataFrame | None = None  # rest days / back-to-backs per (game, team)
+    coach_of: dict | None = None       # (game_id, team_id) -> head coach id
+    current_coach: dict | None = None  # team_id -> head coach id, latest season
 
     def save(self, path: Path | None = None) -> Path:
         path = path or config.DATA_DIR / "models" / f"bundle_{self.as_of}.pkl"
@@ -114,11 +117,14 @@ def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: flo
     size = dict(zip(pm.players.tolist(), np.log(pm.reb_def_w)))
     recent_games = before["games"].sort_values("date").game_id.iloc[-coach_games:]
     ev = before["events"][before["events"].game_id.isin(recent_games)]
-    cm = fit_coach_model(ev, exp[exp.game_id.isin(recent_games)], size)
-    log(f"coach model done ({cm.meta['n_games']} games)")
+    coach_of = coach_map(seasons, T["games"])
+    cm = fit_coach_model(ev, exp[exp.game_id.isin(recent_games)], size, coach_of=coach_of)
+    log(f"coach model done ({cm.meta['n_games']} games, {cm.meta['n_coaches']} coaches with own tendencies)")
 
     bundle = ModelBundle(as_of, pm, tm, cm, em, exp, size, meta=dict(seasons=seasons, half_life=half_life_days))
     bundle.rest = rest_table(T["games"])  # includes future scheduled games we know about
+    bundle.coach_of = coach_of
+    bundle.current_coach = head_coaches(seasons[-1]).set_index("team_id").coach_id.to_dict()
     if calibrate:
         cal_ids = before["games"].sort_values("date").game_id.iloc[-calib_games:].tolist()
         season_of = before["games"].set_index("game_id").season
@@ -262,7 +268,11 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
     if b2b is None and getattr(bundle, "rest", None) is not None and "game_id" in spec:
         r = bundle.rest.set_index(["game_id", "team_id"]).b2b
         b2b = (bool(r.get((spec["game_id"], spec["home"]), False)), bool(r.get((spec["game_id"], spec["away"]), False)))
+    coach_of = getattr(bundle, "coach_of", {}) or {}
+    current = getattr(bundle, "current_coach", {}) or {}
+    coaches = tuple(coach_of.get((spec.get("game_id"), t), current.get(t)) for t in (spec["home"], spec["away"]))
     return dict(home=spec["home"], away=spec["away"], home_ids=home_ids, away_ids=away_ids, ids=ids,
+                coaches=coaches,
                 b2b=b2b or (False, False),
                 exp_min=exp_min, starter_rate=starter_rate, starters=starters,
                 size=np.array([bundle.size.get(p, 0.0) for p in ids]))
@@ -292,7 +302,7 @@ def simulate_game(bundle: ModelBundle, inp: dict, n_sims: int = 2000, seed: int 
 def _sim_chunk(args):
     gp, cm, em, inp, n, seed, pu = args
     factory = lambda g, rng: LearnedCoach(g, cm, inp["starters"], inp["exp_min"], inp["starter_rate"],
-                                          inp["size"], rng)
+                                          inp["size"], rng, coach_ids=inp.get("coaches", (None, None)))
     return simulate(gp, n_sims=n, seed=seed, coach_factory=factory, endgame=em, param_uncertainty=pu)
 
 

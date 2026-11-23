@@ -108,7 +108,7 @@ class LearnedCoach:
 
     MAX_TIMEOUTS = 7
 
-    def __init__(self, gp, cm, starters, exp_min, starter_rate, size, rng):
+    def __init__(self, gp, cm, starters, exp_min, starter_rate, size, rng, coach_ids=(None, None)):
         from nbasim.model import coach as cmod
         self.cmod = cmod
         self.gp, self.cm, self.rng = gp, cm, rng
@@ -120,6 +120,9 @@ class LearnedCoach:
         self.last_out = np.full(n, np.nan)
         self.timeouts = np.zeros(2, dtype=int)
         self.hist = [(0.0, 0, 0)]
+        # Each bench gets its own coach's tendencies (league coach if unknown).
+        coefs = getattr(cm, "coefs", None)
+        self.coef = [coefs(c) if coefs else (cm.out_coef, cm.in_coef, cm.to_coef) for c in coach_ids]
 
     # -------------------------------------------------------------- engine hooks
     def period_start(self, st, eng):
@@ -149,7 +152,7 @@ class LearnedCoach:
                 continue
             opp_run, own_run = self._runs(st, team)
             x = self.cmod.timeout_features(st.period, st.clock, margin, opp_run, own_run)
-            if self.rng.random() < self.cm.p_timeout(x):
+            if self.rng.random() < 1 / (1 + np.exp(-(x @ self.coef[team][2]))):
                 self.timeouts[team] += 1
                 kind = "timeout"
                 break
@@ -179,7 +182,7 @@ class LearnedCoach:
             fouls=st.box[on, -2],
             starter=self.starter_rate[on],
             period=st.period, clock=st.clock, margin_abs=margin_abs)
-        outs = on[self.rng.random(len(on)) < self.cm.p_out(X)]
+        outs = on[self.rng.random(len(on)) < 1 / (1 + np.exp(-(X @ self.coef[team][0])))]
         if len(outs) == 0:
             return
         bench = self._bench(st, team)
@@ -201,7 +204,9 @@ class LearnedCoach:
             rest_min=rest, never_played=never.astype(float), fouls=st.box[bench, -2],
             starter=self.starter_rate[bench], size_gap=gap,
             period=st.period, clock=st.clock, margin_abs=abs(st.margin(team)))
-        return bench[self.rng.choice(len(bench), p=self.cm.in_probs(X))]
+        u = X @ self.coef[team][1]
+        e = np.exp(u - u.max())
+        return bench[self.rng.choice(len(bench), p=e / e.sum())]
 
     def _swap(self, st, team, out, inn):
         st.on[team] = np.where(st.on[team] == out, inn, st.on[team])

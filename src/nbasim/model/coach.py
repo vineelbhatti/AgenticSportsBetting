@@ -108,6 +108,11 @@ def in_features(opp, exp_min, behind_min, rest_min, never_played, fouls, starter
 
 TO_NAMES = ["p1", "p2", "p3", "p4", "ot", "late_close", "opp_run", "own_run", "end_period"]
 
+# Features each coach gets his own adjustment on.
+COACH_OUT = ["intercept", "role", "foul_trouble", "garbage_x_role"]  # sub frequency, starter reliance,
+#                                                                      foul caution, blowout behavior
+COACH_IN = ["role", "rest"]                                          # who he brings in
+
 
 def timeout_features(period, clock, margin_abs, opp_run, own_run):
     _, late_close, _ = situation(period, clock, margin_abs)
@@ -127,6 +132,26 @@ class CoachModel:
     in_coef: np.ndarray
     to_coef: np.ndarray
     meta: dict = field(default_factory=dict)
+    # Per-coach deviations from the league coach (shrunk toward 0). Unknown coach = league.
+    coach_ids: list = field(default_factory=list)
+    out_coach: np.ndarray | None = None   # (C, len(COACH_OUT)) added to the matching out coefs
+    in_coach: np.ndarray | None = None    # (C, len(COACH_IN))
+    to_coach: np.ndarray | None = None    # (C,) added to every period intercept
+
+    def coefs(self, coach_id) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(out, in, timeout) coefficient vectors for one coach."""
+        out, inn, to = self.out_coef.copy(), self.in_coef.copy(), self.to_coef.copy()
+        if coach_id in self.coach_ids and self.out_coach is not None:
+            c = self.coach_ids.index(coach_id)
+            for k, name in enumerate(COACH_OUT):
+                if name == "intercept":
+                    out[:len(OPP_TYPES)] += self.out_coach[c, k]
+                else:
+                    out[OUT_NAMES.index(name)] += self.out_coach[c, k]
+            for k, name in enumerate(COACH_IN):
+                inn[IN_NAMES.index(name)] += self.in_coach[c, k]
+            to[:5] += self.to_coach[c]
+        return out, inn, to
 
     def p_out(self, X):
         return 1 / (1 + np.exp(-(X @ self.out_coef)))
@@ -167,7 +192,7 @@ def _opp_type(group: pd.DataFrame) -> str:
     return "other"
 
 
-def build_coach_data(events: pd.DataFrame, exp: pd.DataFrame, size: dict):
+def build_coach_data(events: pd.DataFrame, exp: pd.DataFrame, size: dict, coach_of: dict | None = None):
     """Returns (out_X, out_y, in_X, in_group, in_chosen, to_X, to_y).
 
     exp: expected-minutes table with game_id, player_id, exp_min, starter_rate, min.
@@ -175,6 +200,7 @@ def build_coach_data(events: pd.DataFrame, exp: pd.DataFrame, size: dict):
     """
     exp_idx = exp.set_index(["game_id", "player_id"])
     out_X, out_y, in_X, in_g, in_c, to_X, to_y = [], [], [], [], [], [], []
+    crec = {"out": [], "in": [], "to": [], "of": coach_of or {}}  # coach id per row
     gcount = 0
     for gid, g in events.groupby("game_id", sort=False):
         home, away = int(g.home_id.iloc[0]), int(g.away_id.iloc[0])
@@ -222,7 +248,7 @@ def build_coach_data(events: pd.DataFrame, exp: pd.DataFrame, size: dict):
             period_start = i > 0 and rows[i - 1]["period"] != r0["period"]
             if period_start:
                 _record(cur_on, prev_on, "period_start", r0, home, away, roster, info, played, stint_start,
-                        last_out, fouls, size, gid, out_X, out_y, in_X, in_g, in_c)
+                        last_out, fouls, size, gid, out_X, out_y, in_X, in_g, in_c, crec)
             for team in (home, away):
                 for p in cur_on[team] - prev_on[team]:
                     stint_start[p] = t_now
@@ -241,7 +267,7 @@ def build_coach_data(events: pd.DataFrame, exp: pd.DataFrame, size: dict):
                 after = {home: set(rows[j]["home_on"]), away: set(rows[j]["away_on"])}
                 opp = _opp_type(pd.DataFrame(grp))
                 _record(after, cur_on, opp, grp[-1], home, away, roster, info, played, stint_start,
-                        last_out, fouls, size, gid, out_X, out_y, in_X, in_g, in_c)
+                        last_out, fouls, size, gid, out_X, out_y, in_X, in_g, in_c, crec)
                 # Timeout decisions.
                 to_teams = {r["team_id"] for r in grp if r["event"] == "timeout"}
                 for team in (home, away):
@@ -249,6 +275,7 @@ def build_coach_data(events: pd.DataFrame, exp: pd.DataFrame, size: dict):
                     margin = abs(grp[-1]["home_score"] - grp[-1]["away_score"])
                     to_X.append(timeout_features(r0["period"], r0["clock"], margin, opp_run, own_run))
                     to_y.append(float(team in to_teams))
+                    crec["to"].append(crec["of"].get((gid, team), -1))
                 for team in (home, away):
                     for p in after[team] - cur_on[team]:
                         stint_start[p] = rows[j]["t"]
@@ -259,8 +286,9 @@ def build_coach_data(events: pd.DataFrame, exp: pd.DataFrame, size: dict):
             i = j
         gcount += 1
     in_group = np.concatenate([np.full(len(x), k) for k, x in enumerate(in_X)]) if in_X else np.array([])
+    coaches = dict(out=np.concatenate(crec["out"]), group=np.array(crec["in"]), to=np.array(crec["to"]))
     return (np.vstack(out_X), np.concatenate(out_y), np.vstack(in_X), in_group, np.concatenate(in_c),
-            np.vstack(to_X), np.array(to_y), gcount)
+            np.vstack(to_X), np.array(to_y), gcount, coaches)
 
 
 def _runs(hist, is_home, t_now, window=150.0):
@@ -274,7 +302,7 @@ def _runs(hist, is_home, t_now, window=150.0):
 
 
 def _record(after, before, opp, r, home, away, roster, info, played, stint_start, last_out, fouls, size,
-            gid, out_X, out_y, in_X, in_g, in_c):
+            gid, out_X, out_y, in_X, in_g, in_c, crec=None):
     period, clock, t = r["period"], r["clock"], r["t"]
     margin_abs = abs(r["home_score"] - r["away_score"])
     frac = min(t / REG, 1.0)
@@ -294,6 +322,9 @@ def _record(after, before, opp, r, home, away, roster, info, played, stint_start
             starter=np.array([info[p][1] for p in on]),
             period=period, clock=clock, margin_abs=margin_abs))
         out_y.append(np.array([p in outs for p in on], dtype=float))
+        cid = crec["of"].get((gid, team), -1) if crec is not None else -1
+        if crec is not None:
+            crec["out"].append(np.full(len(on), cid))
         bench = [p for p in roster[team] if p not in before[team] and fouls.get(p, 0) < 6]
         for p_in in ins:
             if p_in not in bench:
@@ -310,11 +341,14 @@ def _record(after, before, opp, r, home, away, roster, info, played, stint_start
                 starter=np.array([info[b][1] for b in bench]),
                 size_gap=gap, period=period, clock=clock, margin_abs=margin_abs))
             in_c.append(np.array([b == p_in for b in bench], dtype=float))
+            if crec is not None:
+                crec["in"].append(cid)
             bench = [b for b in bench if b != p_in]
 
 
 # ----------------------------------------------------------------------------- fitting
 def _fit_conditional_logit(X, group, chosen, ridge=1.0):
+    ridge = np.broadcast_to(np.asarray(ridge, dtype=float), (X.shape[1],))
     n_groups = int(group.max()) + 1
     G = sparse.csr_matrix((np.ones(len(group)), (group, np.arange(len(group)))), shape=(n_groups, len(group)))
 
@@ -327,18 +361,59 @@ def _fit_conditional_logit(X, group, chosen, ridge=1.0):
         ll = (chosen * u).sum() - (m + np.log(s)).sum()
         p = e / s[group]
         grad = X.T @ (chosen - p)
-        return -ll + 0.5 * ridge * b @ b, -grad + ridge * b
+        return -ll + 0.5 * (ridge * b) @ b, -grad + ridge * b
 
     res = optimize.minimize(f, np.zeros(X.shape[1]), jac=True, method="L-BFGS-B")
     return res.x
 
 
-def fit_coach_model(events, exp, size) -> CoachModel:
-    oX, oy, iX, ig, ic, tX, ty, n_games = build_coach_data(events, exp, size)
+def _coach_block(X, names, feats, coach_of_row, coaches):
+    """Sparse per-coach interaction columns: for a row with coach c, column c*F+k holds
+    feature k (1 for "intercept")."""
+    F = len(feats)
+    lk = {c: i for i, c in enumerate(coaches)}
+    ci = np.array([lk.get(c, -1) for c in coach_of_row])
+    rows, cols, vals = [], [], []
+    has = np.where(ci >= 0)[0]
+    for k, f in enumerate(feats):
+        v = np.ones(len(X)) if f == "intercept" else X[:, names.index(f)]
+        rows.append(has)
+        cols.append(ci[has] * F + k)
+        vals.append(v[has])
+    return sparse.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                             shape=(len(X), len(coaches) * F))
+
+
+def fit_coach_model(events, exp, size, coach_of: dict | None = None, coach_ridge: float = 40.0,
+                    min_rows: int = 2000) -> CoachModel:
+    """coach_of: (game_id, team_id) -> coach id. With it, each coach gets his own adjustments
+    (sub frequency, starter reliance, foul-trouble caution, blowout behavior, bench choice,
+    timeouts), shrunk toward the league coach by `coach_ridge`."""
+    oX, oy, iX, ig, ic, tX, ty, n_games, rec = build_coach_data(events, exp, size, coach_of)
     pen_o = np.r_[np.zeros(len(OPP_TYPES)), np.ones(oX.shape[1] - len(OPP_TYPES))]
-    out_coef, _ = ridge_logistic(sparse.csr_matrix(oX), oy, pen_o)
-    in_coef = _fit_conditional_logit(iX, ig, ic)
-    to_coef, _ = ridge_logistic(sparse.csr_matrix(tX), ty, np.r_[np.zeros(5), np.ones(len(TO_NAMES) - 5)])
-    return CoachModel(out_coef, in_coef, to_coef, meta=dict(
-        n_games=n_games, n_out=len(oy), n_in=int(ic.sum()), n_to=len(ty),
-        out_rate=float(oy.mean()), to_rate=float(ty.mean())))
+    pen_i = np.ones(iX.shape[1])
+    pen_t = np.r_[np.zeros(5), np.ones(len(TO_NAMES) - 5)]
+    ids, counts = np.unique(rec["out"][rec["out"] >= 0], return_counts=True) if coach_of else ([], [])
+    coaches = [int(c) for c, n in zip(ids, counts) if n >= min_rows]
+    if not coaches:
+        out_coef, _ = ridge_logistic(sparse.csr_matrix(oX), oy, pen_o)
+        in_coef = _fit_conditional_logit(iX, ig, ic)
+        to_coef, _ = ridge_logistic(sparse.csr_matrix(tX), ty, pen_t)
+        cm = CoachModel(out_coef, in_coef, to_coef)
+    else:
+        C = len(coaches)
+        Xo = sparse.hstack([sparse.csr_matrix(oX), _coach_block(oX, OUT_NAMES, COACH_OUT, rec["out"], coaches)]).tocsr()
+        b, _ = ridge_logistic(Xo, oy, np.r_[pen_o, np.full(C * len(COACH_OUT), coach_ridge)])
+        out_coef, out_coach = b[:oX.shape[1]], b[oX.shape[1]:].reshape(C, len(COACH_OUT))
+        in_rows = rec["group"][ig.astype(int)]  # coach of each candidate row
+        Xi = sparse.hstack([sparse.csr_matrix(iX), _coach_block(iX, IN_NAMES, COACH_IN, in_rows, coaches)]).tocsr()
+        b = _fit_conditional_logit(Xi, ig, ic, ridge=np.r_[pen_i, np.full(C * len(COACH_IN), coach_ridge)])
+        in_coef, in_coach = b[:iX.shape[1]], b[iX.shape[1]:].reshape(C, len(COACH_IN))
+        Xt = sparse.hstack([sparse.csr_matrix(tX), _coach_block(tX, TO_NAMES, ["intercept"], rec["to"], coaches)]).tocsr()
+        b, _ = ridge_logistic(Xt, ty, np.r_[pen_t, np.full(C, coach_ridge)])
+        to_coef, to_coach = b[:tX.shape[1]], b[tX.shape[1]:]
+        cm = CoachModel(out_coef, in_coef, to_coef, coach_ids=coaches, out_coach=out_coach,
+                        in_coach=in_coach, to_coach=to_coach)
+    cm.meta = dict(n_games=n_games, n_out=len(oy), n_in=int(ic.sum()), n_to=len(ty),
+                   out_rate=float(oy.mean()), to_rate=float(ty.mean()), n_coaches=len(coaches))
+    return cm

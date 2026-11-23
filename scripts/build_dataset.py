@@ -56,13 +56,11 @@ def build(season: str):
     rebounds.to_parquet(out / "rebounds.parquet", index=False)
     fouls.to_parquet(out / "fouls.parquet", index=False)
 
-    # Game metadata: date, home/away team.
-    sched = fetch_schedule(season)
-    sched = sched[sched.GAME_ID.isin(gids)]
-    games = (sched.assign(is_home=sched.MATCHUP.str.contains("vs."))
-             .pivot_table(index=["GAME_ID", "GAME_DATE"], columns="is_home", values="TEAM_ID", aggfunc="first")
-             .rename(columns={True: "home_id", False: "away_id"}).reset_index()
-             .rename(columns={"GAME_ID": "game_id", "GAME_DATE": "date"}))
+    # Game metadata: date from the schedule, home/away from the play-by-play (the schedule's
+    # "vs."/"@" labels are ambiguous for neutral-site games).
+    sched = fetch_schedule(season).drop_duplicates("GAME_ID").set_index("GAME_ID").GAME_DATE
+    games = events.groupby("game_id")[["home_id", "away_id"]].first().reset_index()
+    games["date"] = games.game_id.map(sched)
     games["season"] = season
     games.to_parquet(out / "games.parquet", index=False)
 
