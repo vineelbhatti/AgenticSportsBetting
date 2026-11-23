@@ -192,7 +192,11 @@ class Engine:
             # Who acts and what they do.
             if rng.random() < gp.team_tov_rate:
                 return "tov"  # team turnover (shot clock, 8-second, etc.)
-            w = gp.usage[o][:, None] * gp.mix[o]
+            u = gp.usage[o]
+            if self.endgame is not None and self.endgame.is_clutch(st.period, st.clock if st.period >= 4 else 999,
+                                                                  st.margin(off)):
+                u = u ** self.endgame.clutch_gamma
+            w = u[:, None] * gp.mix[o]
             if cell is not None:
                 w = w.copy()
                 w[:, 3:5] *= self.endgame.three_mult[cell]
@@ -225,7 +229,7 @@ class Engine:
             # Field goal attempt.
             z = kind
             logit = (gp.zone_base[z] + gp.shoot[actor, z] + gp.rim_def[d, ZONE_GROUP[z]].sum()
-                     + (gp.home_adv if off == 0 else 0.0))
+                     + (gp.home_adv if off == 0 else 0.0) + gp.shot_ctx[off])
             made = rng.random() < _sig(logit)
             pts = 3 if THREE[z] else 2
             st.box[actor, S["fga"]] += 1

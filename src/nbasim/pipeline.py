@@ -19,8 +19,9 @@ import pandas as pd
 
 from nbasim import config
 from nbasim.data.minutes import expected_minutes, load_box_minutes
+from nbasim.data.schedule import add_rest, rest_table
 from nbasim.model.coach import CoachModel, fit_coach_model
-from nbasim.model.endgame import EndgameModel, fit_endgame_model
+from nbasim.model.endgame import EndgameModel, fit_clutch_gamma, fit_endgame_model
 from nbasim.model.player import PlayerModel, fit_player_model
 from nbasim.model.team import TeamModel, fit_team_model
 from nbasim.sim.calibrate import calibrate_coach, calibrate_pace, real_possessions_per_game
@@ -42,6 +43,7 @@ class ModelBundle:
     exp: pd.DataFrame          # expected minutes per (game, player), pre-game only
     size: dict
     meta: dict = field(default_factory=dict)
+    rest: pd.DataFrame | None = None  # rest days / back-to-backs per (game, team)
 
     def save(self, path: Path | None = None) -> Path:
         path = path or config.DATA_DIR / "models" / f"bundle_{self.as_of}.pkl"
@@ -92,6 +94,7 @@ def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: flo
         raise ValueError(f"no games before {as_of}")
     for k in ("actions", "rebounds"):
         before[k] = before[k].assign(w=recency_weights(before[k].date, as_of, half_life_days))
+    before["actions"] = add_rest(before["actions"], T["games"])
     log(f"fitting on {before['games'].game_id.nunique()} games before {as_of} ({', '.join(seasons)})")
 
     pm = fit_player_model(before["actions"], before["rebounds"])
@@ -99,7 +102,8 @@ def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: flo
     tm = fit_team_model(before["actions"], before["fouls"])
     em = fit_endgame_model(before["possessions"], before["actions"], before["fouls"],
                            dict(zip(pm.players.tolist(), pm.ft)))
-    log("team + endgame models done")
+    em.clutch_gamma = fit_clutch_gamma(before["actions"], pm)
+    log(f"team + endgame models done (clutch gamma {em.clutch_gamma:.2f})")
 
     box = pd.concat([load_box_minutes(s) for s in seasons], ignore_index=True)
     exp = expected_minutes(box)  # uses only prior games for each row
@@ -110,6 +114,7 @@ def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: flo
     log(f"coach model done ({cm.meta['n_games']} games)")
 
     bundle = ModelBundle(as_of, pm, tm, cm, em, exp, size, meta=dict(seasons=seasons, half_life=half_life_days))
+    bundle.rest = rest_table(T["games"])  # includes future scheduled games we know about
     if calibrate:
         cal_ids = before["games"].sort_values("date").game_id.iloc[-calib_games:].tolist()
         season_of = before["games"].set_index("game_id").season
@@ -172,7 +177,12 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
             if p not in chosen:
                 chosen.append(p)
         starters.append(np.array([offset + roster.index(p) for p in chosen[:5]]))
+    b2b = spec.get("b2b")
+    if b2b is None and getattr(bundle, "rest", None) is not None and "game_id" in spec:
+        r = bundle.rest.set_index(["game_id", "team_id"]).b2b
+        b2b = (bool(r.get((spec["game_id"], spec["home"]), False)), bool(r.get((spec["game_id"], spec["away"]), False)))
     return dict(home=spec["home"], away=spec["away"], home_ids=home_ids, away_ids=away_ids, ids=ids,
+                b2b=b2b or (False, False),
                 exp_min=exp_min, starter_rate=starter_rate, starters=starters,
                 size=np.array([bundle.size.get(p, 0.0) for p in ids]))
 
@@ -180,7 +190,8 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
 def simulate_game(bundle: ModelBundle, inp: dict, n_sims: int = 2000, seed: int = 0, cm=None,
                   param_uncertainty: bool = True):
     cm = cm or bundle.cm
-    gp = GameParams.build(bundle.pm, bundle.tm, inp["home_ids"], inp["away_ids"], inp["home"], inp["away"])
+    gp = GameParams.build(bundle.pm, bundle.tm, inp["home_ids"], inp["away_ids"], inp["home"], inp["away"],
+                          b2b=inp.get("b2b", (False, False)))
     factory = lambda g, rng: LearnedCoach(g, cm, inp["starters"], inp["exp_min"], inp["starter_rate"],
                                           inp["size"], rng)
     return simulate(gp, n_sims=n_sims, seed=seed, coach_factory=factory, endgame=bundle.em,

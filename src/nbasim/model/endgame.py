@@ -19,6 +19,7 @@ from scipy import optimize
 from nbasim.data.parse import period_length, period_start
 
 WINDOW = 180.0  # seconds left in Q4/OT where late-game behavior is modeled
+CLUTCH_SECS, CLUTCH_MARGIN = 300.0, 5
 # Margin from the OFFENSE's perspective (positive = offense leads).
 MARGIN_EDGES = [-99, -7, -4, -1, 0, 3, 6, 10, 99]   # bins: <-7, -7..-4, -4..-1, -1..0 (tied), 1-3, 4-6, 7-10, >10
 TIME_EDGES = [0, 24, 60, 120, WINDOW + 0.01]
@@ -38,7 +39,12 @@ class EndgameModel:
     dur_mult: np.ndarray    # (margin bins, time bins) multiplier on try duration
     three_mult: np.ndarray  # (margin bins, time bins) multiplier on 3PA weight
     ft_beta: float          # who shoots the FTs: weight ~ exp(ft_beta * FT%)
+    clutch_gamma: float = 1.0  # late & close: usage weights raised to this power (stars take over)
     meta: dict = field(default_factory=dict)
+
+    @staticmethod
+    def is_clutch(period, secs_left, margin):
+        return period >= 4 and secs_left <= CLUTCH_SECS and abs(margin) <= CLUTCH_MARGIN
 
     def cell(self, margin, secs_left):
         return margin_bin(margin), time_bin(secs_left)
@@ -148,3 +154,29 @@ def fit_endgame_model(poss, actions, fouls, ft_pct: dict, strength: float = 30.0
 
     return EndgameModel(hack=hack, dur_mult=dur_mult, three_mult=three_mult, ft_beta=ft_beta,
                         meta=dict(n_late=len(late), n_hacks=int(late.hacked.sum()), base_rate=base_rate, n_target=len(chosen) if len(X) else 0))
+
+
+def fit_clutch_gamma(actions: pd.DataFrame, pm) -> float:
+    """MLE of gamma in P(i acts) ~ usage_i^gamma among the 5, on late & close possessions."""
+    a = actions[actions.actor.notna() & actions.off_on.map(len).eq(5) & (actions.period >= 4)
+                & (actions.secs_left <= CLUTCH_SECS) & (actions.margin.abs() <= CLUTCH_MARGIN)]
+    if "shooting" in a:
+        a = a[(a.kind != "ft_trip") | a.shooting.fillna(True).astype(bool)]
+    lk = pm.meta["_lookup"]
+    L, c = [], []
+    for lu, act in zip(a.off_on, a.actor):
+        ix = [lk.get(int(p), -1) for p in lu]
+        if min(ix) < 0 or int(act) not in lu:
+            continue
+        L.append(np.log(pm.usage[ix]))
+        c.append(list(lu).index(int(act)))
+    if len(L) < 200:
+        return 1.0
+    L, c = np.array(L), np.array(c)
+
+    def nll(g):
+        u = g[0] * L
+        u = u - u.max(1, keepdims=True)
+        return -(u[np.arange(len(u)), c] - np.log(np.exp(u).sum(1))).sum()
+
+    return float(optimize.minimize(nll, [1.0]).x[0])

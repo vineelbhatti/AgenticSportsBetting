@@ -46,13 +46,15 @@ class GameParams:
     dur_second: np.ndarray
     pace: np.ndarray           # (2,) duration multiplier when each team is on offense
     home_adv: float            # log-odds bump on home shots
+    shot_ctx: np.ndarray       # (2,) extra log-odds on each team's shots (rest / back-to-backs)
     known: np.ndarray          # whether each player had data
     # posteriors for drawing
     _post: dict
 
     @classmethod
     def build(cls, pm: PlayerModel, tm: TeamModel, home_ids, away_ids, home_team, away_team,
-              home_adv: float | None = None, neutral: bool = False) -> "GameParams":
+              home_adv: float | None = None, neutral: bool = False,
+              b2b: tuple[bool, bool] = (False, False)) -> "GameParams":
         ids = np.array(list(home_ids) + list(away_ids))
         team = np.array([0] * len(home_ids) + [1] * len(away_ids))
         ix = pm.idx(ids)
@@ -100,6 +102,9 @@ class GameParams:
             pace=np.array([tm.pace_off.get(home_team, 1.0) * tm.pace_def.get(away_team, 1.0),
                            tm.pace_off.get(away_team, 1.0) * tm.pace_def.get(home_team, 1.0)]),
             home_adv=0.0 if neutral else (pm.home_adv if home_adv is None else home_adv),
+            shot_ctx=np.array([  # log-odds shift on shots by team 0 (home) / 1 (away) from rest
+                pm.ctx_coef.get("off_b2b", 0) * b2b[0] + pm.ctx_coef.get("def_b2b", 0) * b2b[1],
+                pm.ctx_coef.get("off_b2b", 0) * b2b[1] + pm.ctx_coef.get("def_b2b", 0) * b2b[0]]),
             known=known, _post=post,
         )
 

@@ -29,6 +29,7 @@ from nbasim.model.fitting import mm_choice_weights, rate_ratio, ridge_logistic, 
 KINDS = ZONES + ["tov", "ft_trip"]  # everything a player can do to end a "try"
 ZONE_GROUP = {"rim": 0, "paint": 0, "mid": 1, "corner3": 2, "above3": 2}  # for defender effects
 HEAVE_DIST = 36  # end-of-period heaves are modeled separately
+CONTEXT = ["off_home", "off_b2b", "def_b2b"]  # game-context effects on shot making
 
 
 @dataclass
@@ -69,6 +70,7 @@ class PlayerModel:
     reb_def_post: tuple
     team_reb_share: tuple               # (offense, defense) share of rebounds credited to the team
     home_adv: float = 0.0               # log-odds bump on home team shots
+    ctx_coef: dict = field(default_factory=dict)  # all context effects (CONTEXT)
     meta: dict = field(default_factory=dict)
 
     def idx(self, player_ids) -> np.ndarray:
@@ -154,19 +156,23 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     zg = np.array([ZONE_GROUP[x] for x in s.zone])
     n = len(s)
     rows = np.arange(n)
-    n_feat = Z + P * Z + P * 3 + 1
-    home = s.off_home.astype(float).to_numpy() if "off_home" in s else np.zeros(n)
+    # Game-context features (unpenalized): home court, back-to-backs.
+    ctx = {c: (s[c].astype(float).to_numpy() if c in s else np.zeros(n)) for c in CONTEXT}
+    C = len(CONTEXT)
+    n_feat = Z + P * Z + P * 3 + C
     X = sparse.csr_matrix(
-        (np.concatenate([np.ones(n * 7), home]),
-         (np.concatenate([rows, rows, np.repeat(rows, 5), rows]),
+        (np.concatenate([np.ones(n * 7), *ctx.values()]),
+         (np.concatenate([rows, rows, np.repeat(rows, 5), *[rows] * C]),
           np.concatenate([z, Z + s_off_idx * Z + z, (Z + P * Z + s_def * 3 + zg[:, None]).ravel(),
-                          np.full(n, n_feat - 1)]))),
+                          *[np.full(n, Z + P * Z + P * 3 + k) for k in range(C)]]))),
         shape=(n, n_feat),
     )
-    pen = np.concatenate([np.zeros(Z), np.full(P * Z, cfg["shoot_ridge"]), np.full(P * 3, cfg["def_ridge"]), [0.0]])
+    pen = np.concatenate([np.zeros(Z), np.full(P * Z, cfg["shoot_ridge"]), np.full(P * 3, cfg["def_ridge"]),
+                          np.zeros(C)])
     beta, sd = ridge_logistic(X, s.made.astype(float).to_numpy(), pen, weights=sw)
-    home_adv = float(beta[-1])
-    beta, sd = beta[:-1], sd[:-1]
+    ctx_coef = {c: float(b) for c, b in zip(CONTEXT, beta[-C:])}
+    home_adv = ctx_coef["off_home"]
+    beta, sd = beta[:-C], sd[:-C]
     zone_base = beta[:Z]
     shoot = beta[Z:Z + P * Z].reshape(P, Z)
     shoot_sd = sd[Z:Z + P * Z].reshape(P, Z)
@@ -272,6 +278,6 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
         steal_base=steal_base, stealer=stealer, stealer_post=(st_shape, st_rate),
         oreb_base=oreb_base, oreb_off=oreb_off, oreb_def=oreb_def, oreb_sd=oreb_sd,
         reb_off_w=reb_off_w, reb_def_w=reb_def_w, reb_off_post=(ro_s, ro_r), reb_def_post=(rd_s, rd_r),
-        team_reb_share=team_reb_share, home_adv=home_adv,
+        team_reb_share=team_reb_share, home_adv=home_adv, ctx_coef=ctx_coef,
         meta={"_lookup": lookup, "cfg": cfg, "n_actions": len(a), "n_rebounds": nr},
     )
