@@ -31,6 +31,7 @@ class GameParams:
     reb_off_w: np.ndarray
     reb_def_w: np.ndarray
     fouler: np.ndarray
+    pair_ast: np.ndarray       # (n, n) multiplier on passer weight: [passer, shooter]
     # league / team constants
     zone_base: np.ndarray
     and1: np.ndarray
@@ -96,6 +97,7 @@ class GameParams:
             oreb_off=take(pm.oreb_off, 0.0), oreb_def=take(pm.oreb_def, 0.0),
             reb_off_w=take(pm.reb_off_w, 1.0), reb_def_w=take(pm.reb_def_w, 1.0),
             fouler=fouler,
+            pair_ast=np.array([[getattr(pm, "pair_ast", {}).get((int(j), int(i)), 1.0) for i in ids] for j in ids]),
             zone_base=pm.zone_base, and1=pm.and1, block_base=pm.block_base, steal_base=pm.steal_base,
             oreb_base=pm.oreb_base, team_reb_share=pm.team_reb_share, team_tov_rate=pm.team_tov_rate,
             p_three_ft=pm.p_three_ft, nsf_rate=tm.nsf_rate, off_foul_share=tm.off_foul_share,

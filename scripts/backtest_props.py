@@ -48,12 +48,16 @@ def main():
     ap.add_argument("--test", type=int, default=80)
     ap.add_argument("--sims", type=int, default=400)
     ap.add_argument("--bundle", help="load a saved bundle instead of fitting")
+    ap.add_argument("--half-life", type=float, default=240.0, help="recency half-life in days")
+    ap.add_argument("--score-effect", type=float, help="fix score effect instead of calibrating")
+    ap.add_argument("--tag", default="", help="suffix for output files")
     a = ap.parse_args()
     rng = np.random.default_rng(0)
 
-    bundle = ModelBundle.load(a.bundle) if a.bundle else fit_bundle(a.as_of)
+    bundle = (ModelBundle.load(a.bundle) if a.bundle else
+              fit_bundle(a.as_of, half_life_days=a.half_life, score_effect=a.score_effect))
     if not a.bundle:
-        print("saved", bundle.save())
+        print("saved", bundle.save(config.DATA_DIR / "models" / f"bundle_{a.as_of}{a.tag}.pkl"))
     seasons = bundle.meta["seasons"]
     games = pd.concat([pd.read_parquet(config.PROCESSED_DIR / s / "games.parquet") for s in seasons])
     test = games[games.date >= a.as_of].sort_values("date").head(a.test)
@@ -90,7 +94,7 @@ def main():
         print(f"  {len(rows) // len(STATS)} player-games, {time.time() - t0:.0f}s", end="\r")
     r = pd.DataFrame(rows)
     r = r[r.n_past >= 3]  # baseline needs some history
-    out = config.DATA_DIR / "backtests" / f"props_{a.as_of}.parquet"
+    out = config.DATA_DIR / "backtests" / f"props_{a.as_of}{a.tag}.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
     r.to_parquet(out, index=False)
     print(f"\n{test.game_id.nunique()} games, {r.groupby('stat').size().iloc[0]} player-games  -> {out}")

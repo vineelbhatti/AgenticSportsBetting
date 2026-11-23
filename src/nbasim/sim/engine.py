@@ -244,7 +244,7 @@ class Engine:
                 st.score[off] += pts
                 if rng.random() < gp.ast_rate[actor, z]:
                     mates = o[o != actor]
-                    st.box[self._pick(mates, gp.passer[mates]), S["ast"]] += 1
+                    st.box[self._pick(mates, gp.passer[mates] * gp.pair_ast[mates, actor]), S["ast"]] += 1
                 if rng.random() < gp.and1[z]:
                     fouler = self._pick(d, gp.fouler[d])
                     self._personal_foul(fouler, dfn)

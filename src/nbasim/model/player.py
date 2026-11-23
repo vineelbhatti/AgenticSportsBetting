@@ -73,6 +73,7 @@ class PlayerModel:
     team_reb_share: tuple               # (offense, defense) share of rebounds credited to the team
     home_adv: float = 0.0               # log-odds bump on home team shots
     ctx_coef: dict = field(default_factory=dict)  # all context effects (CONTEXT)
+    pair_ast: dict = field(default_factory=dict)  # (passer id, shooter id) -> multiplier
     meta: dict = field(default_factory=dict)
 
     def idx(self, player_ids) -> np.ndarray:
@@ -96,17 +97,18 @@ def _lineups(col: pd.Series, lookup: dict) -> np.ndarray:
 
 def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | None = None) -> PlayerModel:
     cfg = {
-        "usage_prior": 3.0,      # Gamma shape; higher = more shrinkage
-        "mix_strength": 40.0,    # pseudo-actions toward league mix
-        "shoot_ridge": 60.0,     # ridge on shooter zone effects
+        "usage_prior": 2.0,      # Gamma shape; higher = more shrinkage
+        "mix_strength": 20.0,    # pseudo-actions toward league mix
+        "shoot_ridge": 40.0,     # ridge on shooter zone effects
         "def_ridge": 400.0,      # ridge on defender effects (noisy; shrink hard)
         "ft_strength": 30.0,
-        "ast_strength": 30.0,
-        "passer_prior": 3.0,
+        "ast_strength": 15.0,
+        "passer_prior": 1.5,
+        "pair_strength": 8.0,    # pseudo-assists toward "no special connection"
         "blk_strength": 30.0,
         "stl_strength": 30.0,
-        "reb_ridge": 300.0,
-        "reb_prior": 3.0,
+        "reb_ridge": 150.0,
+        "reb_prior": 1.5,
         **(cfg or {}),
     }
 
@@ -214,6 +216,19 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     has = (ast_ids >= 0) & (ast_ids[:, None] == s_off_lineups).any(axis=1)
     mates = np.array([[p for p in lu if p != sh] for lu, sh in zip(s_off_lineups[has], m_shooter[has])])
     passer, pa_shape, pa_rate = mm_choice_weights(ast_ids[has], mates, P, cfg["passer_prior"], weights=mw[has])
+    # Pair-specific connections (e.g. a point guard and his main finisher): multiplier on
+    # passer weight for each (passer, shooter) pair = observed / expected, shrunk to 1.
+    sh = m_shooter[has]
+    probs = passer[mates] / passer[mates].sum(1, keepdims=True)
+    exp_pair, obs_pair = {}, {}
+    for k in range(len(sh)):
+        for j, q in zip(mates[k], probs[k]):
+            exp_pair[(j, sh[k])] = exp_pair.get((j, sh[k]), 0.0) + q * mw[has][k]
+        key = (ast_ids[has][k], sh[k])
+        obs_pair[key] = obs_pair.get(key, 0.0) + mw[has][k]
+    ks = cfg["pair_strength"]
+    pair_ast = {(int(players[j]), int(players[i])): (obs_pair.get((j, i), 0.0) + ks) / (e + ks)
+                for (j, i), e in exp_pair.items() if e >= 1.0}
 
     # ----- blocks (on misses, by zone)
     miss = ~s.made.to_numpy()
@@ -275,7 +290,7 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
         mix=mix, mix_post=mix_post, team_tov_rate=team_tov_rate, p_three_ft=p_three_ft,
         zone_base=zone_base, shoot=shoot, shoot_sd=shoot_sd, rim_def=rim_def, rim_def_sd=rim_def_sd,
         ft=ft, ft_post=(ft_a, ft_b), and1=and1,
-        ast_rate=ast_rate, passer=passer, passer_post=(pa_shape, pa_rate),
+        ast_rate=ast_rate, passer=passer, passer_post=(pa_shape, pa_rate), pair_ast=pair_ast,
         block_base=block_base, blocker=blocker, blocker_post=(bl_shape, bl_rate),
         steal_base=steal_base, stealer=stealer, stealer_post=(st_shape, st_rate),
         oreb_base=oreb_base, oreb_off=oreb_off, oreb_def=oreb_def, oreb_sd=oreb_sd,

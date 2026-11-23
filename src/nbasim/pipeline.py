@@ -86,7 +86,8 @@ def recency_weights(dates: pd.Series, as_of: str, half_life_days: float) -> np.n
 def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: float = 240.0,
                coach_games: int = 600, calib_games: int = 30, calibrate: bool = True,
                score_games: int = 150, score_sims: int = 20, drift_days: int = 30,
-               verbose: bool = True) -> ModelBundle:
+               score_effect: float | None = None, verbose: bool = True) -> ModelBundle:
+    """score_effect: fix the score-effect strength instead of calibrating it (slow)."""
     t0 = time.time()
     log = (lambda *x: print(f"[{time.time() - t0:5.0f}s]", *x)) if verbose else (lambda *x: None)
     seasons = seasons or available_seasons()
@@ -134,6 +135,10 @@ def fit_bundle(as_of: str, seasons: list[str] | None = None, half_life_days: flo
         bundle.cm = calibrate_coach(run, cm, verbose=False)
         log(f"coach calibration {bundle.cm.meta['calib']}")
 
+        if score_effect is not None:
+            bundle.pm.ctx_coef["lead"] = score_effect
+            log(f"score effect fixed at {score_effect:+.2f}")
+            return bundle
         # Score effects: margin spread must match real errors (matters for spreads and
         # for how often blowouts send starters to the bench).
         sc_ids = before["games"].sort_values("date").game_id.iloc[-score_games:].tolist()
