@@ -52,7 +52,7 @@ class GameParams:
 
     @classmethod
     def build(cls, pm: PlayerModel, tm: TeamModel, home_ids, away_ids, home_team, away_team,
-              home_adv: float = 0.0) -> "GameParams":
+              home_adv: float | None = None, neutral: bool = False) -> "GameParams":
         ids = np.array(list(home_ids) + list(away_ids))
         team = np.array([0] * len(home_ids) + [1] * len(away_ids))
         ix = pm.idx(ids)
@@ -99,7 +99,8 @@ class GameParams:
             dur_new=tm.dur_new, dur_second=tm.dur_second,
             pace=np.array([tm.pace_off.get(home_team, 1.0) * tm.pace_def.get(away_team, 1.0),
                            tm.pace_off.get(away_team, 1.0) * tm.pace_def.get(home_team, 1.0)]),
-            home_adv=home_adv, known=known, _post=post,
+            home_adv=0.0 if neutral else (pm.home_adv if home_adv is None else home_adv),
+            known=known, _post=post,
         )
 
     def draw(self, rng: np.random.Generator) -> "GameParams":

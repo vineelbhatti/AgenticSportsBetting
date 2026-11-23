@@ -68,6 +68,7 @@ class PlayerModel:
     reb_off_post: tuple
     reb_def_post: tuple
     team_reb_share: tuple               # (offense, defense) share of rebounds credited to the team
+    home_adv: float = 0.0               # log-odds bump on home team shots
     meta: dict = field(default_factory=dict)
 
     def idx(self, player_ids) -> np.ndarray:
@@ -150,15 +151,19 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
     zg = np.array([ZONE_GROUP[x] for x in s.zone])
     n = len(s)
     rows = np.arange(n)
-    n_feat = Z + P * Z + P * 3
+    n_feat = Z + P * Z + P * 3 + 1
+    home = s.off_home.astype(float).to_numpy() if "off_home" in s else np.zeros(n)
     X = sparse.csr_matrix(
-        (np.ones(n * 7),
-         (np.concatenate([rows, rows, np.repeat(rows, 5)]),
-          np.concatenate([z, Z + s_off_idx * Z + z, (Z + P * Z + s_def * 3 + zg[:, None]).ravel()]))),
+        (np.concatenate([np.ones(n * 7), home]),
+         (np.concatenate([rows, rows, np.repeat(rows, 5), rows]),
+          np.concatenate([z, Z + s_off_idx * Z + z, (Z + P * Z + s_def * 3 + zg[:, None]).ravel(),
+                          np.full(n, n_feat - 1)]))),
         shape=(n, n_feat),
     )
-    pen = np.concatenate([np.zeros(Z), np.full(P * Z, cfg["shoot_ridge"]), np.full(P * 3, cfg["def_ridge"])])
+    pen = np.concatenate([np.zeros(Z), np.full(P * Z, cfg["shoot_ridge"]), np.full(P * 3, cfg["def_ridge"]), [0.0]])
     beta, sd = ridge_logistic(X, s.made.astype(float).to_numpy(), pen)
+    home_adv = float(beta[-1])
+    beta, sd = beta[:-1], sd[:-1]
     zone_base = beta[:Z]
     shoot = beta[Z:Z + P * Z].reshape(P, Z)
     shoot_sd = sd[Z:Z + P * Z].reshape(P, Z)
@@ -259,6 +264,6 @@ def fit_player_model(actions: pd.DataFrame, rebounds: pd.DataFrame, cfg: dict | 
         steal_base=steal_base, stealer=stealer, stealer_post=(st_shape, st_rate),
         oreb_base=oreb_base, oreb_off=oreb_off, oreb_def=oreb_def, oreb_sd=oreb_sd,
         reb_off_w=reb_off_w, reb_def_w=reb_def_w, reb_off_post=(ro_s, ro_r), reb_def_post=(rd_s, rd_r),
-        team_reb_share=team_reb_share,
+        team_reb_share=team_reb_share, home_adv=home_adv,
         meta={"_lookup": lookup, "cfg": cfg, "n_actions": len(a), "n_rebounds": nr},
     )

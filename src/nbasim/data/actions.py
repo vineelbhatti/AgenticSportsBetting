@@ -56,6 +56,7 @@ def _game_tables(g: pd.DataFrame):
             t=float(row.t),
             poss_id=int(row.poss_id),
             off_team=int(off),
+            off_home=bool(is_home),
             def_team=away if is_home else home,
             off_on=list(row.home_on if is_home else row.away_on),
             def_on=list(row.away_on if is_home else row.home_on),

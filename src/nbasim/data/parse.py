@@ -112,9 +112,36 @@ def parse_game(pbp: pd.DataFrame, rot: pd.DataFrame, box: pd.DataFrame) -> GameD
         t_out=rot["OUT_TIME_REAL"] / 10.0,
     )[["pid", "tid", "t_in", "t_out"]]
 
+    # Names as the play-by-play itself writes them (handles mid-season name changes).
+    pbp_last: dict[int, set[str]] = {}
+    for pid_, nm in zip(pbp["personId"], pbp["playerName"]):
+        if pid_ and nm:
+            pbp_last.setdefault(int(pid_), set()).add(str(nm).strip().lower())
+
     def starters_at(t: float, tid: int) -> set[int]:
         s = stints[(stints.tid == tid) & (stints.t_in <= t + 0.5) & (stints.t_out > t + 0.5)]
         return set(s.pid)
+
+    def pbp_starters(period: int, tid: int, known: set[int]) -> set[int]:
+        """Fallback when rotation data is incomplete: anyone who appears in the period's
+        play-by-play (or is subbed out) before being subbed in must have started it."""
+        found, subbed_in = set(known), set()
+        roster = [q for q, t in player_team.items() if t == tid]
+        for r in pbp[pbp.period == period].itertuples(index=False):
+            if len(found) >= 5:
+                break
+            if team_of(r) != tid or not r.personId or int(r.personId) in team_ids:
+                continue
+            q = int(r.personId)
+            if r.actionType == "Substitution":
+                m = _SUB.match(r.description or "")
+                if q not in subbed_in:
+                    found.add(q)
+                if m:
+                    subbed_in.update(match_name(m.group(1), roster))
+            elif q not in subbed_in and player_team.get(q) == tid:
+                found.add(q)
+        return found
 
     def match_name(name: str, candidates) -> list[int]:
         """Match a PBP name ('Butler', 'G. Antetokounmpo', 'Je. Green') to player ids."""
@@ -142,6 +169,8 @@ def parse_game(pbp: pd.DataFrame, rot: pd.DataFrame, box: pd.DataFrame) -> GameD
                 hits = plain
         if prefix:
             hits = [p for p in hits if names[p][0].startswith(prefix)]
+        if not hits and not prefix:
+            hits = [p for p in candidates if name.lower() in pbp_last.get(p, ())]
         return hits
 
     def find_by_name(name: str, candidates) -> int | None:
@@ -176,6 +205,8 @@ def parse_game(pbp: pd.DataFrame, rot: pd.DataFrame, box: pd.DataFrame) -> GameD
             ps = period_start(r.period)
             for team in (home_id, away_id):
                 on_floor[team] = starters_at(ps, team)
+                if len(on_floor[team]) < 5:
+                    on_floor[team] = pbp_starters(r.period, team, on_floor[team])
                 if len(on_floor[team]) != 5:
                     warnings.append(f"P{r.period} team {team}: {len(on_floor[team])} starters")
             continue
