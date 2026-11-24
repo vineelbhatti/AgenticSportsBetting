@@ -80,3 +80,17 @@ Every estimate is shrunk toward league averages when data is thin.
 - No odds ingestion yet: compare to book lines manually. Real validation is closing-line value.
 - Rosters for future games come from recent games; check injury news and pass `--out`.
 - Pre-game minutes expectations are recent averages; role changes take a few games to show up.
+
+## Moving to a new machine
+
+```bash
+git clone https://github.com/<you>/AgenticSportsBetting.git && cd AgenticSportsBetting
+uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python -e '.[dev,viewer]'
+gh release download data-2026-11-23 --pattern 'nbasim-data.tar' && tar -xf nbasim-data.tar && rm nbasim-data.tar
+cd viewer && npm install && npm run build && cd ..
+.venv/bin/python -m pytest -q
+```
+
+The data release holds `data/` (raw downloads, processed tables, fitted model bundles,
+backtest results). Without it, rebuild with `scripts/fetch_data.py` + `scripts/build_dataset.py`.
+`CLAUDE.md` carries the project context for Claude Code sessions.

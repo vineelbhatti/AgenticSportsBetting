@@ -10,10 +10,14 @@ dependencies = [
     "duckdb",
     "numpy",
     "tqdm",
+    "scipy",
+    "pdfplumber",
+    "requests",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+viewer = ["fastapi", "uvicorn"]
 
 [build-system]
 requires = ["setuptools>=68"]
