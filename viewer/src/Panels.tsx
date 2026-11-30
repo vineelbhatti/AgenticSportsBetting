@@ -129,11 +129,7 @@ export function MonteCarloPanel({ mc, onOpen }: { mc: MonteCarloResult; onOpen: 
   const w = 100 / counts.length;
   return (
     <div className="mc">
-      <div className="mc-head">
-        <div><b>{mc.game.home.abbr}</b> wins <b>{mc.home_win_pct}%</b> of {mc.n} sims</div>
-        <div className="muted">Avg score {mc.game.away.abbr} {mc.mean_score.away} – {mc.game.home.abbr} {mc.mean_score.home}</div>
-      </div>
-      <div className="muted small">Home margin distribution</div>
+      <div className="muted small">{mc.game.home.abbr} margin across {mc.n.toLocaleString()} sims ({mc.game.home.abbr} wins {mc.home_win_pct}%)</div>
       <svg viewBox="0 0 100 34" className="hist" role="img" aria-label="Margin histogram">
         {counts.map((c, i) => (
           <rect key={i} x={i * w + 0.15} width={w - 0.3} y={30 - (c / max) * 28} height={(c / max) * 28}
@@ -145,20 +141,7 @@ export function MonteCarloPanel({ mc, onOpen }: { mc: MonteCarloResult; onOpen: 
         <text x={0} y={33.5} className="axis">{edges[0]}</text>
         <text x={100} y={33.5} className="axis" textAnchor="end">+{edges[edges.length - 1]}</text>
       </svg>
-      <table className="mc-players">
-        <thead><tr><th>Player</th><th>MIN</th><th>PTS (10–90%)</th><th>REB</th><th>AST</th><th>3PM</th></tr></thead>
-        <tbody>
-          {mc.players.filter((p) => p.stats.min.mean >= 8).map((p) => (
-            <tr key={p.id}>
-              <td><span className="swatch small" style={{ background: mc.game[p.team].color }} />{p.name}</td>
-              <td>{p.stats.min.mean.toFixed(0)}</td>
-              <td>{p.stats.pts.mean.toFixed(1)} <span className="muted">({p.stats.pts.p10}–{p.stats.pts.p90})</span></td>
-              <td>{p.stats.reb.mean.toFixed(1)}</td><td>{p.stats.ast.mean.toFixed(1)}</td><td>{p.stats.fg3m.mean.toFixed(1)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <div className="muted small">Click a simulated game to replay it</div>
+      <div className="muted small">Click any game to watch it play out on the court</div>
       <div className="sims">
         {mc.sims.map((s) => (
           <button key={s.sim} onClick={() => onOpen(s.sim)} className={s.home > s.away ? "w-home" : "w-away"}

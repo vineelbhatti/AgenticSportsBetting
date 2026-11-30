@@ -315,16 +315,50 @@ class Engine:
             return None
 
     # ------------------------------------------------------------------ game
-    def play(self) -> GameState:
+    def _resume(self, start: dict) -> tuple[int, float | None]:
+        """Load a live game state. start: period, clock (seconds left in the period), score
+        (home, away), optional box (players x STATS so far, incl. seconds played) and
+        team_fouls. Returns (period to play, clock to resume at or None = start of period)."""
+        st = self.st
+        st.score[:] = start["score"]
+        if start.get("box") is not None:
+            st.box[:] = start["box"]
+        st.out[:] = st.box[:, S["pf"]] >= 6  # fouled out
+        period, clock = int(start["period"]), float(start["clock"])
+        if clock <= 0:  # between periods: resume at the start of the next one
+            period, clock = period + 1, None
+        done = lambda p: (p - 1) * 720.0 if p <= 5 else 2880.0 + (p - 5) * 300.0
+        length = 720.0 if period <= 4 else 300.0
+        st.elapsed = done(period) + (length - clock if clock is not None else 0.0)
+        # Lineup on the floor: unknown from the scoreboard, so start from the starters (minus
+        # fouled-out players); the coach re-picks at the next stoppage using minutes played.
+        for team, s in enumerate(self.coach.starters):
+            on = [p for p in s if not st.out[p]]
+            bench = [p for p in np.where((self.gp.team == team) & ~st.out)[0] if p not in on]
+            st.on[team] = np.array((on + bench)[:5])
+            st.stint_start[st.on[team]] = st.elapsed
+        if start.get("team_fouls") is not None and clock is not None:
+            st.team_fouls[:] = start["team_fouls"]
+        return period, clock
+
+    def play(self, start: dict | None = None) -> GameState:
+        """Play a full game, or (start = live state, see _resume) the rest of one."""
         st, rng = self.st, self.rng
         tip_winner = int(rng.random() < 0.5)
-        period = 1
+        period, resume_clock = (1, None) if start is None else self._resume(start)
+        first = True
         while True:
             st.period = period
-            st.clock = 720.0 if period <= 4 else 300.0
-            st.team_fouls[:] = 0
-            st.late_fouls[:] = 0
-            self.coach.period_start(st, self)
+            if first and resume_clock is not None:  # mid-period: keep clock, fouls, lineup
+                st.clock = resume_clock
+                if period > 1:
+                    self.coach.period_start(st, self)
+            else:
+                st.clock = 720.0 if period <= 4 else 300.0
+                st.team_fouls[:] = 0
+                st.late_fouls[:] = 0
+                self.coach.period_start(st, self)
+            first = False
             if period in (1, 4):
                 off = tip_winner
             elif period in (2, 3):

@@ -16,3 +16,18 @@ MAX_RETRIES = 4
 
 # The downloader stops cleanly below this much free disk space.
 MIN_FREE_DISK_MB = 800
+
+
+def _load_env(path: Path = ROOT / ".env") -> None:
+    """Read KEY=value lines from .env (gitignored) into the environment, without overriding."""
+    import os
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_env()

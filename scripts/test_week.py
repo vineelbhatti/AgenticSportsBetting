@@ -11,42 +11,18 @@
     python scripts/test_week.py --start 2026-11-16 --picks 100
 """
 import argparse
-import datetime as dt
 import time
 
 import numpy as np
 import pandas as pd
 
 from nbasim import config
-from nbasim.data.injuries import ET, find_latest, download, match_players, parse
-from nbasim.pipeline import ModelBundle, fit_bundle, simulate_with_availability, spec_for_matchup
+from nbasim.backtest import PregameSimulator
+from nbasim.pipeline import ModelBundle, fit_bundle
 from nbasim.report import player_directory
 from nbasim.sim.games import parse_minutes
 
 STATS = {"pts": "points", "reb": "reboundsTotal", "ast": "assists", "fg3m": "threePointersMade"}
-
-
-def report_before_tip(date: str, tip_et: str | None, directory):
-    """Latest injury report at least 30 minutes before tip (default tip 19:00 ET)."""
-    tip = dt.datetime.fromisoformat(f"{date}T{tip_et or '19:00'}").replace(tzinfo=ET)
-    found = find_latest(tip - dt.timedelta(minutes=30), lookback_hours=8)
-    if not found:
-        return None, None
-    rep = match_players(parse(download(found[0])), directory)
-    return rep[rep.date == pd.Timestamp(date).strftime("%m/%d/%Y")], found[0].rsplit("/", 1)[1]
-
-
-def tip_times(rep: pd.DataFrame) -> dict:
-    """matchup ('AWY@HOM') -> 'HH:MM' 24h ET, read from the injury report."""
-    out = {}
-    for m, t in rep[["matchup", "time"]].drop_duplicates().itertuples(index=False):
-        try:
-            out[m] = dt.datetime.strptime(t.replace("(ET)", "").strip(), "%I:%M").strftime("%H:%M")
-        except (ValueError, AttributeError):
-            continue
-    # Report times are 12h without AM/PM; NBA tips are afternoon/evening.
-    return {m: f"{int(h) + 12 if int(h) < 12 else int(h)}:{mm}" for m, (h, mm) in
-            ((m, t.split(":")) for m, t in out.items())}
 
 
 def main():
@@ -72,7 +48,6 @@ def main():
         print("saved", bundle.save(config.DATA_DIR / "models" / f"bundle_{a.start}_week{a.tag}.pkl"))
 
     directory = player_directory(a.seasons)
-    abbr = directory.drop_duplicates("team_id").set_index("team_id").team
     end = (pd.Timestamp(a.start) + pd.Timedelta(days=a.days)).date().isoformat()
     games = pd.concat([pd.read_parquet(config.PROCESSED_DIR / s / "games.parquet") for s in a.seasons])
     games = games[(games.date >= a.start) & (games.date < end)].sort_values(["date", "game_id"])
@@ -93,24 +68,11 @@ def main():
     boxes["min"] = boxes.minutes.map(parse_minutes)
     boxes = boxes[boxes["min"] > 0]
 
-    rows, reports = [], {}
+    sims = PregameSimulator(bundle, directory, n_sims=a.sims, n_jobs=a.jobs)
+    rows = []
     for g in games.itertuples():
-        if g.date not in reports:
-            rep, name = report_before_tip(g.date, None, directory)
-            reports[g.date] = (rep, tip_times(rep) if rep is not None else {})
-        rep, tips = reports[g.date]
-        matchup = f"{abbr.get(g.away_id, '')}@{abbr.get(g.home_id, '')}"
-        if matchup in tips and tips[matchup] < "18:30":  # early tip: use an earlier report
-            rep, _ = report_before_tip(g.date, tips[matchup], directory)
-        spec = spec_for_matchup(bundle, int(g.home_id), int(g.away_id), before=g.date)
-        spec.update(game_id=g.game_id, date=g.date, b2b=None)
-        out, unc = [], {}
-        if rep is not None:
-            r = rep[rep.team_id.isin([g.home_id, g.away_id]) & rep.player_id.notna()]
-            out = [int(p) for p in r[r.play_prob == 0].player_id]
-            unc = {int(p): q for p, q in zip(r.player_id, r.play_prob) if 0 < q < 1}
-        sim, _ = simulate_with_availability(bundle, spec, out=out, uncertain=unc, n_sims=a.sims,
-                                            seed=int(g.game_id) % 2**31, n_jobs=a.jobs)
+        matchup = sims.matchup(g)
+        sim, n_out, n_unc = sims.simulate(g)
         actual = boxes[boxes.game_id == g.game_id].set_index("player_id")
         hist = boxes[boxes.date < g.date]
         for pid, s in sim.groupby("player_id"):
@@ -127,7 +89,7 @@ def main():
                                  pred_p50=np.median(x), pred_p90=np.percentile(x, 90), last10=base,
                                  n_past=len(past), line=line, p_over=(x > line).mean() if len(past) else np.nan,
                                  pit=(x < y).mean() + np.random.default_rng(0).random() * (x == y).mean()))
-        print(f"  {g.date} {matchup:8s} out={len(out)} questionable={len(unc)}  ({time.time() - t0:.0f}s)")
+        print(f"  {g.date} {matchup:8s} out={n_out} questionable={n_unc}  ({time.time() - t0:.0f}s)")
 
     r = pd.DataFrame(rows)
     out_dir = config.DATA_DIR / "backtests" / f"week_{a.start}{a.tag}"

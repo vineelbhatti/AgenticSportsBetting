@@ -11,7 +11,7 @@ from nbasim.sim.params import GameParams
 
 def simulate(gp: GameParams, starters=None, target_min=None, n_sims: int = 1000, seed: int = 0,
              param_uncertainty: bool = True, coach_factory=None,
-             endgame=None, sim_offset: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
+             endgame=None, sim_offset: int = 0, start: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Returns (player box scores, team scores), one row per sim per player / per sim.
 
     Each sim k has its own random generator seeded with (seed, sim_offset + k), so any single
@@ -26,7 +26,7 @@ def simulate(gp: GameParams, starters=None, target_min=None, n_sims: int = 1000,
     boxes, teams = [], []
     for k in range(n_sims):
         sim = sim_offset + k
-        st = play_one(gp, seed, sim, coach_factory, endgame, param_uncertainty)
+        st = play_one(gp, seed, sim, coach_factory, endgame, param_uncertainty, start=start)
         b = pd.DataFrame(st.box, columns=STATS)
         b["sim"] = sim
         b["player_id"] = gp.ids
@@ -40,12 +40,13 @@ def simulate(gp: GameParams, starters=None, target_min=None, n_sims: int = 1000,
 
 
 def play_one(gp: GameParams, seed: int, sim: int, coach_factory, endgame=None, param_uncertainty=True,
-             recorder=None):
-    """Play simulated game number `sim` of a run with this seed. Deterministic."""
+             recorder=None, start: dict | None = None):
+    """Play simulated game number `sim` of a run with this seed. Deterministic.
+    start: live game state to continue from (see Engine._resume); None = from tip-off."""
     rng = np.random.default_rng([seed, sim])
     g = gp.draw(rng) if param_uncertainty else gp
     coach = coach_factory(g, rng)
-    return Engine(g, coach, rng, endgame=endgame, recorder=recorder).play()
+    return Engine(g, coach, rng, endgame=endgame, recorder=recorder).play(start)
 
 
 def prob(box: pd.DataFrame, *conds) -> float:

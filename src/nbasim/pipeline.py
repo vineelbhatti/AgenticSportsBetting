@@ -19,7 +19,7 @@ import pandas as pd
 
 from nbasim import config
 from nbasim.data.coaches import coach_map, head_coaches
-from nbasim.data.minutes import expected_minutes, load_box_minutes
+from nbasim.data.minutes import expected_minutes, load_box_minutes, normalize_team_minutes
 from nbasim.data.schedule import add_rest, rest_table
 from nbasim.model.coach import CoachModel, fit_coach_model
 from nbasim.model.endgame import EndgameModel, fit_clutch_gamma, fit_endgame_model
@@ -227,7 +227,7 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
 
     spec: home/away teams, rosters (players available), starters (local indices).
     exp_overrides: {player_id: minutes} to override expected minutes.
-    out: player ids ruled out (removed from the roster; the coach redistributes minutes).
+    out: player ids ruled out (removed from the roster; teammates' expected minutes rescale to a full game).
     """
     out = set(out or [])
     ex = bundle.exp
@@ -238,30 +238,34 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
         prior = ex[ex.date < spec["date"]].sort_values("date").groupby("player_id").tail(1)
         own = ex[ex.game_id == spec.get("game_id")]
         e = pd.concat([prior[~prior.player_id.isin(own.player_id)], own]).set_index("player_id")
+        own_ids = set(own.player_id)
     elif "game_id" in spec and spec["game_id"] in set(ex.game_id):
         e = ex[ex.game_id == spec["game_id"]].set_index("player_id")
+        own_ids = set(e.index)
     else:  # future game: latest known expectation per player
         e = ex.sort_values("date").groupby("player_id").tail(1).set_index("player_id")
-    exp_of = lambda p: float(e.exp_min.get(p, 10.0))
+        own_ids = set()
+    # Pre-game expectation: this game's own pre-game row (exp_raw) when there is one, else the
+    # expectation carried out of his latest earlier game (exp_next). Older bundles: exp_min.
+    if "exp_next" in e:
+        val = {p: (r.exp_raw if p in own_ids else r.exp_next) for p, r in e[["exp_raw", "exp_next"]].iterrows()}
+    else:
+        val = e.exp_min.to_dict()
+    exp_of = lambda p: float(val.get(p, 10.0))
     home_ids = [p for p in spec["home_ids"] if p not in out]
     away_ids = [p for p in spec["away_ids"] if p not in out]
     ids = home_ids + away_ids
     exp_min = np.array([exp_of(p) for p in ids])
     starter_rate = np.array([float(e.starter_rate.get(p, 0.0)) for p in ids])
-    # Redistribute minutes of ruled-out players to teammates: more to players with room
-    # to play more and of similar size (a big replaces a big).
-    for roster, full in ((home_ids, spec["home_ids"]), (away_ids, spec["away_ids"])):
-        idx = np.array([ids.index(p) for p in roster])
-        for p in [q for q in full if q in out]:
-            m = exp_of(p)
-            room = np.clip(40 - exp_min[idx], 0, None)
-            gap = np.abs(np.array([bundle.size.get(q, 0.0) for q in roster]) - bundle.size.get(p, 0.0))
-            w = room * (0.3 + exp_min[idx] / 36) * np.exp(-1.5 * gap)
-            if w.sum() > 0:
-                exp_min[idx] = np.minimum(exp_min[idx] + m * w / w.sum(), 42)
+    # Each team's available players share a full game. Absences are handled here: whoever is
+    # left absorbs the minutes (teammates' recent averages already reflect long absences).
+    fixed = np.array([p in (exp_overrides or {}) for p in ids])
     for p, m in (exp_overrides or {}).items():
         if p in ids:
             exp_min[ids.index(p)] = m
+    n_home = len(home_ids)
+    for sl in (slice(0, n_home), slice(n_home, len(ids))):
+        exp_min[sl] = normalize_team_minutes(exp_min[sl], fixed=fixed[sl])
     # Starters: given by the spec if still available, else highest expected minutes.
     starters = []
     for team, roster in ((0, home_ids), (1, away_ids)):
@@ -290,16 +294,17 @@ def pregame_inputs(bundle: ModelBundle, spec: dict, exp_overrides: dict | None =
 
 
 def simulate_game(bundle: ModelBundle, inp: dict, n_sims: int = 2000, seed: int = 0, cm=None,
-                  param_uncertainty: bool = True, n_jobs: int = 1):
-    """Simulate one game n_sims times. n_jobs > 1 splits the sims across processes."""
+                  param_uncertainty: bool = True, n_jobs: int = 1, start: dict | None = None):
+    """Simulate one game n_sims times. n_jobs > 1 splits the sims across processes.
+    start: continue from a live game state (see Engine._resume)."""
     cm = cm or bundle.cm
     gp = game_params(bundle, inp)
     if n_jobs <= 1 or n_sims < 200:
-        return _sim_chunk((gp, cm, bundle.em, inp, n_sims, seed, param_uncertainty, 0))
+        return _sim_chunk((gp, cm, bundle.em, inp, n_sims, seed, param_uncertainty, 0, start))
     from concurrent.futures import ProcessPoolExecutor
     sizes = [n_sims // n_jobs + (i < n_sims % n_jobs) for i in range(n_jobs)]
     offsets = np.cumsum([0] + sizes[:-1])
-    jobs = [(gp, cm, bundle.em, inp, k, seed, param_uncertainty, int(o)) for k, o in zip(sizes, offsets)]
+    jobs = [(gp, cm, bundle.em, inp, k, seed, param_uncertainty, int(o), start) for k, o in zip(sizes, offsets)]
     with ProcessPoolExecutor(n_jobs) as ex:
         parts = list(ex.map(_sim_chunk, jobs))
     return pd.concat([b for b, _ in parts], ignore_index=True), pd.concat([t for _, t in parts], ignore_index=True)
@@ -316,9 +321,9 @@ def coach_factory(cm, inp):
 
 
 def _sim_chunk(args):
-    gp, cm, em, inp, n, seed, pu, offset = args
+    gp, cm, em, inp, n, seed, pu, offset, *rest = args
     return simulate(gp, n_sims=n, seed=seed, coach_factory=coach_factory(cm, inp), endgame=em,
-                    param_uncertainty=pu, sim_offset=offset)
+                    param_uncertainty=pu, sim_offset=offset, start=rest[0] if rest else None)
 
 
 def replay_game(bundle: ModelBundle, inp: dict, seed: int, sim: int, game_info: dict, roster: list[dict],
@@ -363,24 +368,55 @@ def spec_for_matchup(bundle: ModelBundle, home: int, away: int, before: str | No
                 starters=[[h_ids.index(p) for p in h_st], [len(h_ids) + a_ids.index(p) for p in a_st]])
 
 
-def simulate_with_availability(bundle: ModelBundle, spec: dict, out=(), uncertain: dict | None = None,
-                               n_sims: int = 2000, seed: int = 0, n_jobs: int = 1):
-    """Pre-game availability as a source of variance: each player in `uncertain`
-    ({player_id: P(plays)}) plays in each sim with that probability. Sims are grouped by
-    availability pattern and each group is simulated with the right roster.
-    Players who sit out a sim have no row in it (props on them are void there)."""
+def availability_groups(spec: dict, out=(), uncertain: dict | None = None, n_sims: int = 2000, seed: int = 0):
+    """Who sits in each sim: each player in `uncertain` ({player_id: P(plays)}) plays with that
+    probability. Sims sharing an availability pattern form a group simulated together.
+    Returns [(sitting player ids, n sims, group seed, first global sim index)]."""
     uncertain = {p: q for p, q in (uncertain or {}).items()
                  if p in spec["home_ids"] + spec["away_ids"] and p not in out}
     rng = np.random.default_rng(seed)
     unc = list(uncertain)
     plays = rng.random((n_sims, len(unc))) < np.array([uncertain[p] for p in unc]) if unc else np.ones((n_sims, 0), bool)
     patterns, counts = np.unique(plays, axis=0, return_counts=True) if unc else (np.ones((1, 0), bool), [n_sims])
-    boxes, teams, offset = [], [], 0
+    groups, offset = [], 0
     for k, (pat, cnt) in enumerate(zip(patterns, counts)):
-        sit = [p for p, on in zip(unc, pat) if not on]
+        groups.append(([p for p, on in zip(unc, pat) if not on], int(cnt), seed * 7919 + k, offset))
+        offset += int(cnt)
+    return groups
+
+
+def simulate_with_availability(bundle: ModelBundle, spec: dict, out=(), uncertain: dict | None = None,
+                               n_sims: int = 2000, seed: int = 0, n_jobs: int = 1):
+    """Pre-game availability as a source of variance (see availability_groups).
+    Players who sit out a sim have no row in it (props on them are void there)."""
+    boxes, teams = [], []
+    for sit, cnt, gseed, offset in availability_groups(spec, out, uncertain, n_sims, seed):
         inp = pregame_inputs(bundle, spec, out=list(out) + sit)
-        b, t = simulate_game(bundle, inp, n_sims=int(cnt), seed=seed * 7919 + k, n_jobs=n_jobs if cnt >= 200 else 1)
+        b, t = simulate_game(bundle, inp, n_sims=cnt, seed=gseed, n_jobs=n_jobs if cnt >= 200 else 1)
         boxes.append(b.assign(sim=b.sim + offset))
         teams.append(t.assign(sim=t.sim + offset))
-        offset += int(cnt)
     return pd.concat(boxes, ignore_index=True), pd.concat(teams, ignore_index=True)
+
+
+def live_start(inp: dict, state: dict) -> dict:
+    """Engine start state from a live scoreboard state (see nbasim.data.live): score and clock
+    are known; each player's minutes so far are estimated as expected minutes x share of the
+    game played (so the coach rotates sensibly); other player stats start at zero, so player
+    results are rest-of-game production."""
+    from nbasim.sim.engine import S, STATS
+    period, clock = int(state["period"]), float(state["clock"])
+    length = 720.0 if period <= 4 else 300.0
+    elapsed = ((period - 1) * 720.0 if period <= 5 else 2880.0 + (period - 5) * 300.0) + (length - clock)
+    box = np.zeros((len(inp["ids"]), len(STATS)))
+    box[:, S["sec"]] = np.asarray(inp["exp_min"], dtype=float) * 60 * min(elapsed / 2880.0, 1.0)
+    return dict(period=period, clock=clock, score=state["score"], box=box)
+
+
+def simulate_live(bundle: ModelBundle, spec: dict, state: dict, out=(), n_sims: int = 1000, seed: int = 0,
+                  n_jobs: int = 1):
+    """Simulate the rest of a game in progress. Returns (box, teams) like simulate_game, with
+    final scores in teams and rest-of-game player stats in box (minutes include the estimate
+    of minutes already played)."""
+    inp = pregame_inputs(bundle, spec, out=list(out))
+    return simulate_game(bundle, inp, n_sims=n_sims, seed=seed, n_jobs=n_jobs if n_sims >= 200 else 1,
+                         start=live_start(inp, state))

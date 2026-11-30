@@ -17,6 +17,52 @@ export interface RosterEntry {
   jersey: string | null;
   position: string | null;
   starter?: boolean;
+  status?: string | null;
+  exp_min?: number;
+}
+
+export interface Injury {
+  id: number | null;
+  name: string;
+  team: Side;
+  status: string;
+  reason: string;
+  play_prob: number;
+  game: string;
+  date: string;
+  on_roster: boolean;
+}
+
+export interface GameInfo {
+  home: TeamInfo;
+  away: TeamInfo;
+  models_as_of?: string;
+  note?: string;
+  injury_reports?: Partial<Record<Side, string>>;
+}
+
+export interface MatchupInfo {
+  game: GameInfo;
+  roster: RosterEntry[];
+  injuries: Injury[];
+}
+
+export interface StatDist {
+  mean: number;
+  p10: number;
+  p50: number;
+  p90: number;
+  hist: number[];
+  edges: number[];
+  line?: number;
+  p_over?: number;
+  ccdf?: number[];
+}
+
+export interface Markets {
+  moneyline: Record<Side, { p: number; odds: number | null }>;
+  spread: { home_line: number; p_home_cover: number; mean_margin: number };
+  total: { line: number; p_over: number; mean: number };
 }
 
 export interface Decision {
@@ -86,15 +132,38 @@ export interface GameLog {
   seed: number;
   sim_index: number;
   coordinates: string;
-  game: { home: TeamInfo; away: TeamInfo; models_as_of?: string; note?: string };
+  game: GameInfo;
   roster: RosterEntry[];
+  run?: { seed: number; sim: number; n: number };
   possessions: Possession[];
   final_score: { home: number; away: number };
   periods: number;
 }
 
+export interface Ccdf { lo: number; p: number[] }
+
+export interface BookSide { price: number; book: string; n_books: number }
+
+export interface GameLinesResp {
+  date: string;
+  source: string | null;
+  odds_provider?: string | null;
+  errors: string[];
+  game: {
+    moneyline?: { home: BookSide | null; away: BookSide | null; p_home_fair: number | null };
+    spread?: { home_win_by: number; home: BookSide | null; away: BookSide | null; p_home_fair: number | null };
+    total?: { line: number; over: BookSide | null; under: BookSide | null; p_over_fair: number | null };
+  };
+  props: Record<string, Record<string, { line: number; over: BookSide | null; under: BookSide | null; p_over_fair: number | null }>>;
+}
+
 export interface MonteCarloResult {
-  game: { home: TeamInfo; away: TeamInfo };
+  game: GameInfo;
+  live?: LiveState;
+  markets: Markets;
+  margin_ccdf: Ccdf;
+  total_ccdf: Ccdf;
+  injuries: Injury[];
   seed: number;
   n: number;
   home_win_pct: number;
@@ -105,6 +174,21 @@ export interface MonteCarloResult {
     id: number;
     name: string;
     team: Side;
-    stats: Record<string, { mean: number; p10: number; p50: number; p90: number; hist: number[]; edges: number[] }>;
+    play_pct: number;
+    status: string | null;
+    stats: Record<string, StatDist>;
   }[];
+}
+
+export interface SlateGame {
+  id: string;
+  date: string;
+  status: string;
+  home: string;
+  away: string;
+}
+
+export interface LiveState {
+  game_id: string; status: "scheduled" | "live" | "final" | "unknown"; status_text: string;
+  period: number; clock: number; score: [number, number]; // [home, away]
 }
