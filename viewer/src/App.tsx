@@ -183,12 +183,20 @@ export default function App() {
 
   // ---- game carousel: drag/swipe, trackpad, arrow keys, chevrons, strip
   useEffect(() => {
-    fetch("/api/slate").then((r) => (r.ok ? r.json() : [])).then((g: SlateGame[]) => {
+    // Pull the schedule on load and every 2 minutes (new day, NBA Cup games added, live statuses).
+    let first = true;
+    const load = () => fetch("/api/slate").then((r) => (r.ok ? r.json() : null)).then((g: SlateGame[] | null) => {
+      if (!g) return;
       setSlate(g);
-      const i = g.findIndex((x) => x.home === home && x.away === away);
+      const [a, h] = gameKey.current.split("@");
+      const i = g.findIndex((x) => x.home === h && x.away === a);
       if (i >= 0) setGi(i);
-      else if (!params.has("home") && g.length) { setGi(0); setHome(g[0].home); setAway(g[0].away); }
+      else if (first && !params.has("home") && g.length) { setGi(0); setHome(g[0].home); setAway(g[0].away); }
+      first = false;
     }).catch(() => {});
+    load();
+    const id = window.setInterval(load, 120000);
+    return () => clearInterval(id);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const goTo = (i: number, dir?: number) => {

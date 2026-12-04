@@ -5,7 +5,7 @@
 
 Endpoints
   GET  /api/teams                                  teams with colors
-  GET  /api/slate?days=3                           upcoming games (stats.nba.com scoreboard), cached 30 min
+  GET  /api/slate?days=3                           upcoming games (stats.nba.com scoreboard v3), refreshed every 2 min
   GET  /api/matchup?home&away                      rosters + official injury report statuses
   POST /api/simulate     {home, away, seed}        one game's event log (sim 0 of that seed)
   POST /api/montecarlo   {home, away, n, seed}     headless run: markets, player props, per-sim results
@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import functools
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -171,35 +172,51 @@ def _game_of_sim(home: str, away: str, seed: int, sim: int, n: int):
     raise HTTPException(400, "sim out of range")
 
 
-_slate_cache: dict = {"at": 0.0, "days": 0, "games": []}
+_slate_cache: dict = {"at": 0.0, "days": 0, "day": None, "games": []}
+
+
+def _scoreboard_v3(date: str, tries: int = 3) -> list[dict]:
+    """Games on `date` from stats.nba.com's v3 scoreboard, retrying connection resets."""
+    from nba_api.stats.library.http import NBAStatsHTTP
+    for k in range(tries):
+        try:
+            return NBAStatsHTTP().send_api_request(endpoint="scoreboardv3", parameters={"GameDate": date, "LeagueID": "00"},
+                                                   timeout=config.REQUEST_TIMEOUT).get_dict()["scoreboard"]["games"]
+        except Exception:  # noqa: BLE001 - stats.nba.com sometimes resets connections
+            if k == tries - 1:
+                raise
+            time.sleep(1.5 * (k + 1))
+    return []
 
 
 @app.get("/api/slate")
 def slate(days: int = 3):
-    """Upcoming games: today's (ET) slate and the next few days that have games."""
-    from nba_api.stats.endpoints import scoreboardv2
-    if time.time() - _slate_cache["at"] < 1800 and _slate_cache["days"] == days:
+    """Upcoming games: today's (ET) slate and the next few days that have games (incl. NBA Cup)."""
+    today = dt.datetime.now(ET).date()
+    # Live schedule: re-pulled every 2 minutes, and immediately when the ET date rolls over.
+    if time.time() - _slate_cache["at"] < 120 and _slate_cache["days"] == days and _slate_cache["day"] == today:
         return _slate_cache["games"]
-    by_id = {t["id"]: t["abbr"] for t in TEAMS.values()}
-    games, today, found = [], dt.datetime.now(ET).date(), 0
+    games, found, failed = [], 0, []
     for k in range(days + 4):
         if found >= days:
             break
         d = today + dt.timedelta(days=k)
         try:
-            gh = scoreboardv2.ScoreboardV2(game_date=d.isoformat(), timeout=30).game_header.get_data_frame()
-        except Exception:  # noqa: BLE001 - stats.nba.com sometimes resets connections
+            day = _scoreboard_v3(d.isoformat())
+        except Exception as e:  # noqa: BLE001
+            print(f"slate: scoreboard for {d} failed: {e!r}", flush=True)
+            failed.append(d)
             continue
-        gh = gh.drop_duplicates("GAME_ID")
-        if gh.empty:
+        if not day:
             continue
         found += 1
-        for r in gh.itertuples():
-            home, away = by_id.get(int(r.HOME_TEAM_ID)), by_id.get(int(r.VISITOR_TEAM_ID))
-            if home and away:
-                games.append({"id": str(r.GAME_ID), "date": d.isoformat(), "status": str(r.GAME_STATUS_TEXT).strip(),
+        for g in day:
+            home, away = g["homeTeam"]["teamTricode"], g["awayTeam"]["teamTricode"]
+            if home in TEAMS and away in TEAMS:
+                games.append({"id": str(g["gameId"]), "date": d.isoformat(), "status": str(g.get("gameStatusText") or "").strip(),
                               "home": home, "away": away})
-    _slate_cache.update(at=time.time(), days=days, games=games)
+    # A failed day would silently drop that day's games: don't cache, retry on the next request.
+    _slate_cache.update(at=0.0 if failed else time.time(), days=days, day=today, games=games)
     return games
 
 
@@ -569,6 +586,28 @@ def repair_picks_log(path: Path) -> int:
     return len(df)
 
 
+_started_cache: dict = {}  # date -> (fetched_at, {"AWY@HOM": status_text})
+
+
+def _started_games(date: str) -> dict:
+    """Games on `date` that have tipped off (live or final), from the fresh v3 scoreboard
+    (cached 60 s). Falls back to the slate's status text if the scoreboard is unreachable."""
+    hit = _started_cache.get(date)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    try:
+        from nba_api.stats.library.http import NBAStatsHTTP
+        d = NBAStatsHTTP().send_api_request(endpoint="scoreboardv3", parameters={"GameDate": date, "LeagueID": "00"},
+                                            timeout=config.REQUEST_TIMEOUT).get_dict()
+        started = {f"{g['awayTeam']['teamTricode']}@{g['homeTeam']['teamTricode']}": str(g.get("gameStatusText") or "").strip()
+                   for g in d["scoreboard"]["games"] if int(g.get("gameStatus") or 1) >= 2}
+    except Exception:  # noqa: BLE001 - fall back to the (slower-updating) slate statuses
+        started = {f"{g['away']}@{g['home']}": g["status"] for g in slate()
+                   if g["date"] == date and not re.search(r"\d:\d\d\s*[ap]m|^\s*$|ppd|postponed", g["status"], re.I)}
+    _started_cache[date] = (time.time(), started)
+    return started
+
+
 @app.get("/api/daily")
 def daily(date: str, top: int = 60, alt: bool = False, sort: str = "confidence"):
     from nbasim.viewer.daily import best, price, price_books
@@ -584,8 +623,14 @@ def daily(date: str, top: int = 60, alt: bool = False, sort: str = "confidence")
     books = _book_odds(date, out)
     if len(books):
         priced = pd.concat([priced, price_books(books, sims, include_alt=alt)], ignore_index=True)
-    b = best(priced, top, sort)
     _log_prices(date, priced, job)
+    # Once a game tips off its prices reflect the score, so its "best" bets are just decided
+    # outcomes. Only pregame games are ranked.
+    started = _started_games(date)
+    if len(priced) and started:
+        priced = priced[~priced.game.isin(started)]
+    out["started"] = [dict(game=k, status=v) for k, v in started.items()]
+    b = best(priced, top, sort)
     out.update(markets=int(len(markets)), priced=int(len(priced)),
                prices_at=kalshi_at,
                market_counts=markets.market.value_counts().to_dict() if len(markets) else {},

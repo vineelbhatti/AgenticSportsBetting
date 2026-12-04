@@ -18,7 +18,7 @@ interface Daily {
   date: string; status: "idle" | "running" | "done"; done: number; total: number; n: number | null;
   errors: string[]; bets: Bet[]; markets: number; priced?: number; prices_at?: string; market_counts?: Record<string, number>;
   odds_provider?: string | null; odds_remaining?: string | null; book_rows?: number; book_counts?: Record<string, number>;
-  books?: string[]; book_prices_at?: string;
+  books?: string[]; book_prices_at?: string; started?: { game: string; status: string }[];
 }
 
 const MARKET_LABEL: Record<string, string> = { moneyline: "Moneyline", spread: "Spread", total: "Total", pts: "Points", reb: "Rebounds", ast: "Assists", fg3m: "Threes", pra: "PRA" };
@@ -117,6 +117,9 @@ export function BestBets({ slate, teams, onOpenGame }: { slate: SlateGame[]; tea
       {logFor && <PlayerLog t={logFor} onClose={() => setLogFor(null)} />}
       {err && <div className="error card">{err}</div>}
       {data?.errors?.length ? <div className="error card small">{data.errors.join(" · ")}</div> : null}
+      {data?.started?.length ? (
+        <div className="muted small started-note">Started games are hidden (their prices already reflect the score): {data.started.map((g) => `${g.game} (${g.status})`).join(" · ")}</div>
+      ) : null}
 
       {data?.status === "idle" && (
         <div className="card empty-state rise">
