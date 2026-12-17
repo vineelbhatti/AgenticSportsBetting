@@ -25,6 +25,12 @@ const MARKET_LABEL: Record<string, string> = { moneyline: "Moneyline", spread: "
 const FILTERS = [["all", "All"], ["game", "Game lines"], ["props", "Player props"]] as const;
 const americanOfPrice = (c: number) => (c >= 0.5 ? Math.round((-100 * c) / (1 - c)) : Math.round((100 * (1 - c)) / c));
 
+// "Sweet spot": the kind of bet that has worked in your Kalshi history (scripts/analyze_my_bets.py,
+// Nov 27 - Dec 15: favorites priced 55c+ went 22-4; bets the model gave >= 60% went 15-5; coin flips
+// at 45-55c went 6-11). Only highlighted; nothing is hidden.
+const SWEET_P = 0.6, SWEET_COST = 0.55;
+export const isSweet = (b: { p_used: number; cost: number }) => b.p_used >= SWEET_P && b.cost >= SWEET_COST;
+
 export function BestBets({ slate, teams, onOpenGame }: { slate: SlateGame[]; teams: TeamInfo[]; onOpenGame: (away: string, home: string) => void }) {
   const dates = useMemo(() => [...new Set(slate.map((g) => g.date))], [slate]);
   const [date, setDate] = useState<string | null>(null);
@@ -157,11 +163,18 @@ export function BestBets({ slate, teams, onOpenGame }: { slate: SlateGame[]; tea
           </div>
 
           {bets.length > 0 && (
+            <div className="sweet-note small">
+              <span className="sweet-badge">★ Sweet spot</span> {bets.filter(isSweet).length} of {bets.length} bets: model win chance ≥ 60% and price ≥ 55¢ (−122 or shorter), the bets that have done best in your Kalshi history.
+            </div>
+          )}
+
+          {bets.length > 0 && (
             <div className="featured">
               {bets.slice(0, 3).map((b, i) => (
-                <button key={b.ticker + b.side} className="feature-card rise" style={{ animationDelay: `${i * 90}ms`, "--away-c": color(b.away), "--home-c": color(b.home) } as React.CSSProperties}
+                <button key={b.ticker + b.side} className={`feature-card rise ${isSweet(b) ? "sweet" : ""}`} style={{ animationDelay: `${i * 90}ms`, "--away-c": color(b.away), "--home-c": color(b.home) } as React.CSSProperties}
                         onClick={() => onOpenGame(b.away, b.home)}>
                   <div className="fc-top"><span className="rank">#{i + 1}</span><span className="fc-game"><TeamLogo abbr={b.away} size={20} /> {b.away} @ {b.home} <TeamLogo abbr={b.home} size={20} /></span><span className="tag">{MARKET_LABEL[b.market]}</span></div>
+                  {isSweet(b) && <span className="sweet-badge">★ Sweet spot</span>}
                   <div className="fc-bet">{b.bet}{b.player_id ? <span className="log-link" role="button" onClick={(e) => openLog(b, e)}>Last games ›</span> : null}</div>
                   <div className="fc-price"><span>{fmtOdds(b.source === "book" ? b.price : americanOfPrice(b.cost))}</span><span className="muted small">{priceText(b)}{b.n_books ? ` · best of ${b.n_books}` : ""}</span></div>
                   <ProbBars b={b} />
@@ -179,10 +192,10 @@ export function BestBets({ slate, teams, onOpenGame }: { slate: SlateGame[]; tea
             <div className="bets-cols muted small"><span>Bet</span><span>Market</span><span>Price</span><span>Model</span><span>Market</span><span>Win chance</span><span>EV</span><span>¼ Kelly</span><span /></div>
             {bets.length === 0 && <div className="muted empty-row">No bets pass the filters.</div>}
             {bets.map((b, i) => (
-              <div className="bets-row" key={b.ticker + b.side} style={{ animationDelay: `${Math.min(i, 20) * 25}ms` }} onClick={() => onOpenGame(b.away, b.home)}>
+              <div className={`bets-row ${isSweet(b) ? "sweet" : ""}`} key={b.ticker + b.side} style={{ animationDelay: `${Math.min(i, 20) * 25}ms` }} onClick={() => onOpenGame(b.away, b.home)}>
                 <span className="br-bet">
                   <span className="br-stripe" style={{ background: `linear-gradient(180deg, ${color(b.away)}, ${color(b.home)})` }} />
-                  <span><b>{b.bet}</b><span className="muted small">{b.away} @ {b.home}{b.player_id ? <> · <button className="log-link" onClick={(e) => openLog(b, e)}>Last games ›</button></> : null}</span></span>
+                  <span><b>{isSweet(b) && <span className="sweet-star" title="Sweet spot: win chance ≥ 60% and price ≥ 55¢">★ </span>}{b.bet}</b><span className="muted small">{b.away} @ {b.home}{b.player_id ? <> · <button className="log-link" onClick={(e) => openLog(b, e)}>Last games ›</button></> : null}</span></span>
                 </span>
                 <span className="tag">{MARKET_LABEL[b.market]}</span>
                 <span><b>{fmtOdds(b.source === "book" ? b.price : americanOfPrice(b.cost))}</b> <span className="muted small">{b.source === "book" ? b.book : `${Math.round(b.ask * 100)}¢`}</span></span>

@@ -60,6 +60,68 @@ def bundle() -> ModelBundle:
     return ModelBundle.load(Path(path))
 
 
+# --- Daily model update, run by the server itself (macOS blocks scheduled background jobs
+# from reading ~/Desktop, so launchd/cron can't do it). Every morning after UPDATE_HOUR local
+# time, if the newest model is older than today: fetch new games, refit, then hot-swap the model.
+UPDATE_HOUR = 6
+_update = {"status": "idle", "last": None, "error": None}
+
+
+def _models_dir() -> Path:
+    return config.DATA_DIR / "models"
+
+
+def _use_latest_model() -> str | None:
+    """Point the server at data/models/latest.txt's model and drop everything derived from the old one."""
+    latest = _models_dir() / "latest.txt"
+    if not latest.exists():
+        return None
+    path = str(_models_dir() / latest.read_text().strip())
+    if path != os.environ.get("NBASIM_BUNDLE"):
+        from nbasim.viewer.gamelog import season_log
+        os.environ["NBASIM_BUNDLE"] = path
+        for f in (bundle, directory, rosters, shot_locations, season_log):
+            f.cache_clear()
+    return path
+
+
+def _model_date() -> str:
+    return Path(os.environ.get("NBASIM_BUNDLE", "")).stem.removeprefix("bundle_")[:10]
+
+
+def _update_loop():
+    import subprocess
+    import sys
+    while True:
+        now = dt.datetime.now()
+        if now.hour >= UPDATE_HOUR and _model_date() < now.date().isoformat() and _update["last"] != now.date():
+            _update.update(status="running", last=now.date(), error=None)
+            print(f"[{now:%H:%M}] daily model update starting", flush=True)
+            with open(config.ROOT / "logs" / "update_model.log", "w") as log:
+                r = subprocess.run([sys.executable, str(config.ROOT / "scripts" / "update_model.py")],
+                                   stdout=log, stderr=subprocess.STDOUT, cwd=config.ROOT)
+            if r.returncode == 0:
+                print(f"daily model update done -> {_use_latest_model()}", flush=True)
+                _update.update(status="done")
+            else:
+                print("daily model update failed (see logs/update_model.log); keeping the current model", flush=True)
+                _update.update(status="failed", error=f"exit {r.returncode}")
+        time.sleep(600)
+
+
+@app.on_event("startup")
+def _start_updater():
+    (config.ROOT / "logs").mkdir(exist_ok=True)
+    threading.Thread(target=_update_loop, daemon=True, name="model-update").start()
+
+
+@app.get("/api/model")
+def model_info():
+    """Which model the server is using and the daily-update status."""
+    return {"model": Path(os.environ.get("NBASIM_BUNDLE", "")).name, "as_of": _model_date(),
+            "update": {**_update, "last": str(_update["last"]) if _update["last"] else None}}
+
+
 @functools.lru_cache(maxsize=1)
 def directory() -> pd.DataFrame:
     return player_directory(bundle().meta["seasons"][-2:])
